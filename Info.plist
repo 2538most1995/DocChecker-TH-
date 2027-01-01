@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>DocChecker TH</string>
+    <key>CFBundleDisplayName</key>
+    <string>DocChecker TH</string>
+    <key>CFBundleIdentifier</key>
+    <string>th.docchecker.companion</string>
+    <key>CFBundleVersion</key>
+    <string>5.8.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>5.8.0</string>
+    <key>CFBundleExecutable</key>
+    <string>doc-checker-th</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>DocChecker TH ต้องการสิทธิ์เชื่อมต่อ Microsoft Word, Excel, PowerPoint, Preview และ Pages เพื่อตรวจทาน ไฮไลต์เฉพาะจุด/เซลล์ และช่วยแก้ไขคำผิดในเอกสาร</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Supported Documents</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>docx</string>
+                <string>doc</string>
+                <string>xlsx</string>
+                <string>xlsm</string>
+                <string>xls</string>
+                <string>ods</string>
+                <string>csv</string>
+                <string>tsv</string>
+                <string>pptx</string>
+                <string>pdf</string>
+                <string>odt</string>
+                <string>rtf</string>
+                <string>txt</string>
+                <string>md</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

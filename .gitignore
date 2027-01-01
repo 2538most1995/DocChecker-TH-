@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Bundled installers & binaries (distributed via GitHub Releases)
+*.dmg
+*.app/
+*.exe
+*.zip
+*.msi
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Local runtime secrets & user configs (never commit!)
+.env
+.env.*
+ai_config.json
+master_profile.json
+custom_dict.json
+shortcuts.json
