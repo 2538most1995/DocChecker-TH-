@@ -1,6 +1,6 @@
 [package]
 name = "doc-checker-th"
-version = "5.9.0"
+version = "5.10.0"
 description = "DocChecker TH — 100% Pure Rust Native macOS Companion ตรวจเอกสารราชการ 4 ชั้น + เอกสารทั่วไป + Live L4 ข้ามไฟล์ + Optional AI API"
 authors = ["DocChecker TH Team"]
 edition = "2021"
@@ -29,6 +29,7 @@ calamine = "0.41"
 
 # Thai NLP / Pattern Extraction & Fuzzy Matching
 regex = "1"
+aho-corasick = "1"
 strsim = "0.11"
 
 # Error Handling

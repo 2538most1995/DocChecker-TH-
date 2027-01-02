@@ -211,6 +211,7 @@ pub fn analyze_gov_layers_1_to_3(
         // Layer 1: สารบรรณ & กฎหมาย สกร. พ.ศ. 2566
         check_layer1_sgr_legacy_terms(blocks, &norm_texts, existing_issues, &mut out);
         check_layer1_sarabun_structure(blocks, &norm_texts, &full_norm, profile, &mut out);
+        crate::official_forms::check(blocks, &mut out);
 
         // Layer 2: องค์ประกอบบังคับตามประเภทเอกสาร (Checklist)
         check_layer2_mandatory_checklists(blocks, &norm_texts, &full_norm, &mut out);
@@ -1404,7 +1405,7 @@ fn extract_time_minutes(s: &str) -> Option<i64> {
 }
 
 /// แปลงวันที่ พ.ศ. เป็น Julian Day Number เพื่อคำนวณระยะห่างวันข้ามเดือน/ข้ามปีได้อย่างแม่นยำ 100%
-fn be_date_to_jdn(year_be: u16, month: u8, day: u8) -> Option<i64> {
+pub(crate) fn be_date_to_jdn(year_be: u16, month: u8, day: u8) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }

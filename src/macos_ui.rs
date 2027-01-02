@@ -4516,6 +4516,9 @@ impl AppController {
         let kind_str = match issue.kind {
             SpellErrorKind::UnicodeAnomaly => "L1 · สระ/วรรณยุกต์ผิดลำดับ",
             SpellErrorKind::CommonTypo => "L1 · คำที่มักเขียนผิด",
+            SpellErrorKind::RoyalName => "L1 · ตรวจพระนาม",
+            SpellErrorKind::OfficialTerm => "L1 · ศัพท์เฉพาะ",
+            SpellErrorKind::Month => "L1 · ตรวจชื่อเดือน",
             SpellErrorKind::UnknownWord => "L1 · คำที่อาจพิมพ์ตก/เพี้ยน",
             SpellErrorKind::AiSpelling => "AI · คำสะกดผิด/ตกหล่น",
         };
@@ -4579,7 +4582,8 @@ impl AppController {
         card.addSubview(&quote_lbl);
         y += qh + 10.0;
 
-        if issue.kind == SpellErrorKind::AiSpelling && !issue.reason.trim().is_empty() {
+        if matches!(issue.kind, SpellErrorKind::AiSpelling | SpellErrorKind::RoyalName
+            | SpellErrorKind::OfficialTerm | SpellErrorKind::Month) && !issue.reason.trim().is_empty() {
             let (reason, rh) = make_wrapping_label(
                 &issue.reason, 12.0, false, &palette.ai_ink, iw, mtm,
             );

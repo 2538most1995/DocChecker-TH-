@@ -26,6 +26,9 @@ use thiserror::Error;
 pub enum SpellErrorKind {
     UnicodeAnomaly,
     CommonTypo,
+    RoyalName,
+    OfficialTerm,
+    Month,
     UnknownWord,
     /// คำสะกดผิด/คำตกหล่นตามบริบทที่ตรวจพบเสริมโดย AI API
     AiSpelling,
@@ -401,6 +404,15 @@ impl ThaiSpellChecker {
             }
         }
 
+        for w in crate::official::words().filter(|w| is_pure_thai_word(w)) {
+            let n = w.chars().count();
+            // Multi-word phrases are protected as exact spans, not general fuzzy candidates.
+            if (3..=28).contains(&n) {
+                max_word_chars = max_word_chars.max(n);
+                base_words.insert(Cow::Borrowed(w));
+            }
+        }
+
         for &w in OFFICIAL_THAI_SUPPLEMENT {
             let len = w.chars().count();
             if len > max_word_chars {
@@ -660,10 +672,46 @@ impl ThaiSpellChecker {
 
         for (index, block) in blocks.iter().enumerate() {
             let mut found = BTreeMap::new();
-            let mut covered_spans =
-                protected_spans(&block.text, &self.custom_words, &extra_allowed);
+            let mut covered_spans = technical_spans(&block.text);
+            let technical_count = covered_spans.len();
+            add_dictionary_spans(&mut covered_spans, &block.text, &self.custom_words, &extra_allowed);
+            let protected_count = covered_spans.len();
+            // Resolve a complete name, abbreviation or official phrase before
+            // the segmenter can propose changes to individual syllables.
+            for hit in crate::official::scan(&block.text) {
+                let (start, end) = (hit.span.start, hit.span.end);
+                // An old exception for a syllable (e.g. นเร) must not hide
+                // an error elsewhere in a known name. Still respect an explicit
+                // whole-name exception and never edit a link, path or code.
+                let excluded = covered_spans[..technical_count].iter()
+                    .any(|&(a,b)| a < end && start < b)
+                    || covered_spans[technical_count..protected_count].iter().any(|&(a,b)| {
+                        let fragment = start <= a && b <= end && (start != a || end != b);
+                        a < end && start < b && !(fragment && hit.kind() == SpellErrorKind::RoyalName)
+                    });
+                if excluded {
+                    continue;
+                }
+                covered_spans.push((start, end));
+                if let Some(fix) = &hit.correction {
+                    found.insert(start, SpellingIssue {
+                        id: String::new(),
+                        kind: hit.kind(),
+                        word: block.text[start..end].to_owned(),
+                        context_snippet: snippet_around(&block.text, start, end, 26),
+                        suggestions: if fix.is_empty() { vec![] } else { vec![fix.clone()] },
+                        reason: hit.reason().into(),
+                        block_index: block.index,
+                        section_type: block.section_type,
+                        occurrence_index: 1,
+                        source_part: block.source_part.clone(),
+                    });
+                }
+            }
             self.check_unicode_anomalies(block, &extra_allowed, &mut covered_spans, &mut found);
             self.check_common_official_typos(block, &mut covered_spans, &mut found);
+
+            covered_spans.extend(crate::official::personal_spans(&block.text));
 
             // ชั้นที่ 3: ตัดคำด้วย TCC-Aware DP + Doubled-Char Collapse + Orphan-Window + Real-Word Compound Engine
             self.check_unknown_tokens(
@@ -1737,7 +1785,7 @@ fn is_thai_leading_vowel(ch: char) -> bool {
     matches!(ch, 'เ' | 'แ' | 'โ' | 'ใ' | 'ไ')
 }
 
-fn is_thai_combining_mark(ch: char) -> bool {
+pub(crate) fn is_thai_combining_mark(ch: char) -> bool {
     matches!(
         ch,
         '\u{0E31}'
@@ -1776,6 +1824,12 @@ pub(crate) fn protected_spans(
     custom: &HashSet<String>,
     profile: &HashSet<String>,
 ) -> Vec<(usize, usize)> {
+    let mut spans = technical_spans(text);
+    add_dictionary_spans(&mut spans, text, custom, profile);
+    spans
+}
+
+fn technical_spans(text: &str) -> Vec<(usize, usize)> {
     static TECHNICAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)(?:https?://|www\.|[a-z]:\\|file://)[^\s<>"'()\[\]{}“”]+"#,
@@ -1784,10 +1838,15 @@ pub(crate) fn protected_spans(
         ))
         .expect("technical spans")
     });
-    let mut spans: Vec<_> = TECHNICAL
-        .find_iter(text)
-        .map(|m| (m.start(), m.end()))
-        .collect();
+    TECHNICAL.find_iter(text).map(|m| (m.start(), m.end())).collect()
+}
+
+fn add_dictionary_spans(
+    spans: &mut Vec<(usize, usize)>,
+    text: &str,
+    custom: &HashSet<String>,
+    profile: &HashSet<String>,
+) {
     for term in custom.iter().chain(profile) {
         if term.trim().is_empty() {
             continue;
@@ -1796,7 +1855,6 @@ pub(crate) fn protected_spans(
             spans.push((start, start + term.len()));
         }
     }
-    spans
 }
 
 /// ตำแหน่งที่ i ของผลลัพธ์ตรงกับไบต์ที่ boundaries[i] ของข้อความเดิม

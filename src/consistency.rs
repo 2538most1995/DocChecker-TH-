@@ -771,9 +771,9 @@ static SEMESTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid SEMESTER_RE")
 });
 
-static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<anchor>ลงวันที่|ในวันที่|กำหนดจัดวันที่|วันที่จัดงาน|วันที่จัดโครงการ|วันที่จัดอบรม|วันที่จัดประชุม|วันที่จัด|วันที่)\s*(?P<day>\d{1,2})\s*(?P<month>มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม|ม\.ค\.|ก\.พ\.|มี\.ค\.|เม\.ย\.|พ\.ค\.|มิ\.ย\.|ก\.ค\.|ส\.ค\.|ก\.ย\.|ต\.ค\.|พ\.ย\.|ธ\.ค\.)\s*(?:พ\.ศ\.\s*)?(?P<year>25\d{2})",
+        r"(?:(?P<anchor>ลงวันที่|ในวันที่|กำหนดจัดวันที่|วันที่จัดงาน|วันที่จัดโครงการ|วันที่จัดอบรม|วันที่จัดประชุม|วันที่จัด|วันที่)\s*)?(?P<day>[0-9]{1,2})\s*(?P<month>มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม|ม\.ค\.|ก\.พ\.|มี\.ค\.|เม\.ย\.|พ\.ค\.|มิ\.ย\.|ก\.ค\.|ส\.ค\.|ก\.ย\.|ต\.ค\.|พ\.ย\.|ธ\.ค\.)\s*(?:พ\.ศ\.\s*)?(?P<year>25\d{2})",
     )
     .expect("valid DATE_RE")
 });
@@ -801,7 +801,7 @@ static THAI_NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[๐-๙]+(?:[.,][๐-๙]+)*").expect("valid THAI_NUM_TOKEN_RE"));
 
 static ARABIC_NUM_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*").expect("valid ARABIC_NUM_TOKEN_RE"));
+    LazyLock::new(|| Regex::new(r"[0-9]+(?:[.,][0-9]+)*").expect("valid ARABIC_NUM_TOKEN_RE"));
 
 // ============================================================================
 // Main Analysis Entry Point
@@ -2603,7 +2603,12 @@ fn check_dates(
     for nb in blocks {
         for caps in DATE_RE.captures_iter(&nb.normalized) {
             let full = caps.get(0).expect("full date match");
-            let anchor = &caps["anchor"];
+            // Standalone or tabular dates still need calendar validation, but
+            // must never be counted as event dates in the conflict detector.
+            if nb.normalized[..full.start()].ends_with(|ch: char| ch.is_ascii_digit())
+                || nb.normalized[full.end()..].starts_with(|ch: char| ch.is_ascii_digit()) {
+                continue;
+            }
             let Ok(day) = caps["day"].parse::<u8>() else {
                 continue;
             };
@@ -2638,6 +2643,33 @@ fn check_dates(
                 continue;
             }
 
+            const WEEKDAYS: [&str; 7] = [
+                "วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์", "วันอาทิตย์",
+            ];
+            let prefix = nb.normalized[..full.start()].trim_end();
+            let before_date = prefix.strip_suffix("ที่").unwrap_or(prefix).trim_end();
+            if let Some(written) = WEEKDAYS.iter().find(|&&s| before_date.ends_with(s)) {
+                if let Some(jdn) = crate::gov_rules::be_date_to_jdn(year_be, month_num, day) {
+                    let actual = WEEKDAYS[jdn.rem_euclid(7) as usize];
+                    if *written != actual {
+                        let start = before_date.len() - written.len();
+                        issues.push(ConsistencyIssue {
+                            id: String::new(),
+                            category: IssueCategory::Date,
+                            badge_label: IssueCategory::Date.badge_label().into(),
+                            severity: Severity::Warning,
+                            title: "ชื่อวันไม่ตรงกับวันที่ในปฏิทิน".into(),
+                            message: format!("{canonical} ตรงกับ{actual} แต่ระบุ{written} โปรดเทียบกำหนดการต้นฉบับ"),
+                            expected: None,
+                            replace_target: None,
+                            similarity_score: None,
+                            occurrences: vec![nb.make_occurrence(start, full.end(), canonical.clone())],
+                        });
+                    }
+                }
+            }
+
+            let Some(anchor) = caps.name("anchor").map(|a| a.as_str()) else { continue; };
             // 2. แยกวันที่ของ "หนังสือที่อ้างถึง/อนุมัติ" ออกจากวันที่ออกหนังสือฉบับปัจจุบัน
             // แต่ยังตรวจความสอดคล้องภายในกลุ่มหนังสืออ้างถึงด้วย (จับเช่น ลงวันที่ 15 มิ.ย. vs ลงวันที่ 25 มิ.ย.!)
             let before = tail_chars(&nb.normalized[..full.start()], 48);
@@ -2702,7 +2734,7 @@ fn emit_date_conflict(
     });
 }
 
-fn parse_thai_month(month: &str) -> Option<(u8, &'static str)> {
+pub(crate) fn parse_thai_month(month: &str) -> Option<(u8, &'static str)> {
     match month {
         "มกราคม" | "ม.ค." => Some((1, "มกราคม")),
         "กุมภาพันธ์" | "ก.พ." => Some((2, "กุมภาพันธ์")),
@@ -2720,7 +2752,7 @@ fn parse_thai_month(month: &str) -> Option<(u8, &'static str)> {
     }
 }
 
-fn days_in_thai_month(month: u8, year_be: u16) -> u8 {
+pub(crate) fn days_in_thai_month(month: u8, year_be: u16) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
