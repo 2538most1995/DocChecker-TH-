@@ -10,6 +10,7 @@ pub mod gov_rules;
 pub mod shortcuts;
 pub mod spellcheck;
 pub mod universal_parser;
+pub mod ui_design;
 pub mod watcher;
 pub mod word_bridge;
 
@@ -48,7 +49,7 @@ use crate::word_bridge::{extract_live_blocks_for_named_doc, ActiveAppKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const EMBEDDED_THAI_DICT: &str = include_str!("../resources/thai_dict.txt");
@@ -153,36 +154,22 @@ fn section_type_key(sec: SectionType) -> &'static str {
 }
 
 impl FullAnalysisResult {
-    /// จัดกลุ่มคำผิดที่สะกดคำเดียวกันให้เหลือ 1 การ์ดต่อ 1 คำ (เรียงตามลำดับการพบครั้งแรก)
+    /// Keep conflicting contextual suggestions separate, even for the same spelling.
     pub fn grouped_spelling_issues(&self) -> Vec<GroupedSpellingIssue<'_>> {
-        let mut order: Vec<String> = Vec::new();
-        let mut map: std::collections::HashMap<String, Vec<&SpellingIssue>> =
-            std::collections::HashMap::new();
-
+        let mut groups = Vec::<GroupedSpellingIssue<'_>>::new();
+        let mut positions = std::collections::HashMap::new();
         for sp in &self.spelling.issues {
-            let key = sp.word.clone();
-            if !map.contains_key(&key) {
-                order.push(key.clone());
-            }
-            map.entry(key).or_default().push(sp);
+            let key = (sp.word.as_str(), sp.suggestions.first());
+            let index = *positions.entry(key).or_insert_with(|| {
+                groups.push(GroupedSpellingIssue {
+                    primary: sp,
+                    all_occurrences: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            groups[index].all_occurrences.push(sp);
         }
-
-        order
-            .into_iter()
-            .filter_map(|k| {
-                let mut list = map.remove(&k)?;
-                if list.is_empty() {
-                    return None;
-                }
-                let primary = list[0];
-                // จำกัดรายการย่อยสูงสุด 8 จุดบนการ์ด (เก็บ primary ไว้เสมอ)
-                list.truncate(8);
-                Some(GroupedSpellingIssue {
-                    primary,
-                    all_occurrences: list,
-                })
-            })
-            .collect()
+        groups
     }
 
     /// สร้างบทสรุป "สิ่งที่ต้องแก้ไข" แบบกระชับ เรียงตามความสำคัญ (ด่วน -> คำผิด -> ควรตรวจ -> แนะนำ)
@@ -218,12 +205,7 @@ impl FullAnalysisResult {
         // 2. คำผิดชัดเจน (จัดกลุ่มตามคำ ไม่ซ้ำซ้อน)
         for grp in &grouped_spelling {
             let sp = grp.primary;
-            let count = self
-                .spelling
-                .issues
-                .iter()
-                .filter(|x| x.word == sp.word)
-                .count();
+            let count = grp.all_occurrences.len();
             let first_loc =
                 human_location_label(sp.section_type, sp.block_index, &sp.source_part);
             let loc_lbl = if count > 1 {
@@ -270,7 +252,7 @@ impl FullAnalysisResult {
 
         let is_clean = items.is_empty();
         let headline = if is_clean {
-            "ผ่านเกณฑ์เรียบร้อย — ไม่พบจุดต้องแก้ไข".to_string()
+            "ไม่พบจุดที่ต้องแก้ไขในข้อความที่ตรวจได้".to_string()
         } else {
             let mut parts = Vec::new();
             if urgent_count > 0 {
@@ -396,6 +378,28 @@ impl CrossDocEntry {
     }
 }
 
+// Source, analysis and AI summary change together. A new Arc identifies each
+// analysis, even on re-checking a file with the same name within a millisecond.
+struct DocumentReview {
+    source: Arc<CachedBlocks>,
+    analysis: FullAnalysisResult,
+    ai_summary: Option<String>,
+}
+
+struct BundleReview {
+    inputs: Arc<Vec<CrossDocInput>>,
+    report: CrossDocumentReport,
+}
+
+#[derive(Default)]
+struct BundleState {
+    entries: Vec<CrossDocEntry>,
+    revision: u64,
+    review: Option<BundleReview>,
+}
+
+const STALE_REVIEW: &str = "เอกสารเปลี่ยนไปแล้ว จึงข้ามผลตรวจรอบก่อน";
+
 /// แกนหลักของระบบ (Thread-Safe + Lazy Background Dictionary Init เพื่อเปิดแอปทันทีใน < 50ms)
 pub struct DocCheckerEngine {
     spellchecker: RwLock<Option<ThaiSpellChecker>>,
@@ -403,20 +407,18 @@ pub struct DocCheckerEngine {
     ai_config: RwLock<AiConfig>,
     shortcut_config: RwLock<ShortcutConfig>,
     watcher: Mutex<Option<DocxWatcherHandle>>,
-    last_analysis: RwLock<Option<FullAnalysisResult>>,
-    last_ai_summary: RwLock<Option<String>>,
-    /// แคช DocumentBlock ล่าสุดในหน่วยความจำ เพื่อให้แก้ Master Profile / Custom Dict / AI แล้วตรวจซ้ำทันที
-    last_blocks: RwLock<Option<CachedBlocks>>,
-    /// ชุดเอกสารสำหรับ Layer 4 Cross-Document Audit (รองรับทั้งไฟล์บนเครื่อง และเอกสารที่กำลังเปิดอยู่!)
-    cross_doc_entries: RwLock<Vec<CrossDocEntry>>,
-    last_cross_report: RwLock<Option<CrossDocumentReport>>,
+    current: RwLock<Option<DocumentReview>>,
+    bundle: RwLock<BundleState>,
     config_dir: PathBuf,
 }
 
 impl DocCheckerEngine {
     /// เปิดโครงสร้างทันทีโดยไม่บล็อก Main Thread (ค่อยโหลดพจนานุกรม 62,000 คำบน Background Thread)
     pub fn initialize_fast() -> Self {
-        let config_dir = default_config_dir();
+        Self::with_config_dir(default_config_dir())
+    }
+
+    fn with_config_dir(config_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&config_dir);
 
         let profile_path = config_dir.join("master_profile.json");
@@ -446,11 +448,8 @@ impl DocCheckerEngine {
             ai_config: RwLock::new(ai_config),
             shortcut_config: RwLock::new(shortcut_config),
             watcher: Mutex::new(None),
-            last_analysis: RwLock::new(None),
-            last_ai_summary: RwLock::new(None),
-            last_blocks: RwLock::new(None),
-            cross_doc_entries: RwLock::new(Vec::new()),
-            last_cross_report: RwLock::new(None),
+            current: RwLock::new(None),
+            bundle: RwLock::new(BundleState::default()),
             config_dir,
         }
     }
@@ -519,7 +518,7 @@ impl DocCheckerEngine {
     }
 
     pub fn last_analysis(&self) -> Option<FullAnalysisResult> {
-        self.last_analysis.read().ok().and_then(|g| g.clone())
+        Some(self.current.read().ok()?.as_ref()?.analysis.clone())
     }
 
     pub fn current_watched_path(&self) -> Option<PathBuf> {
@@ -669,7 +668,7 @@ impl DocCheckerEngine {
     }
 
     pub fn last_ai_summary(&self) -> Option<String> {
-        self.last_ai_summary.read().ok().and_then(|g| g.clone())
+        self.current.read().ok()?.as_ref()?.ai_summary.clone()
     }
 
     /// เรียก AI API มาตรวจลึกเอกสารปัจจุบัน (เสริมผล Local Rust L1–L3 โดยไม่ทับผลเดิม)
@@ -678,35 +677,25 @@ impl DocCheckerEngine {
         if !cfg.is_ready() {
             return Err("ยังไม่ได้เปิดใช้งานหรือใส่ AI API Key (ไปที่ ตั้งค่า > AI API)".to_string());
         }
-        let cached = self
-            .last_blocks
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| "ยังไม่มีเอกสารที่เปิดตรวจอยู่ — กรุณาเปิดไฟล์หรือตรวจจากแอปก่อน".to_string())?;
+        let (cached, mut analysis) = {
+            let guard = self.current.read().map_err(|_| "อ่านผลตรวจไม่ได้")?;
+            let review = guard.as_ref().ok_or("กรุณาเปิดไฟล์หรือตรวจข้อความก่อนใช้ AI")?;
+            (Arc::clone(&review.source), review.analysis.clone())
+        };
         let profile = self.master_profile();
-        let existing_titles: Vec<String> = self
-            .last_analysis()
-            .map(|a| {
-                let mut list: Vec<String> = a
-                    .consistency
-                    .issues
-                    .into_iter()
-                    .filter(|i| i.category != IssueCategory::AiReview)
-                    .map(|i| i.title)
-                    .collect();
-                for sp in a
-                    .spelling
-                    .issues
-                    .into_iter()
-                    .filter(|s| s.kind != crate::spellcheck::SpellErrorKind::AiSpelling)
-                    .take(10)
-                {
-                    list.push(format!("คำผิด: {}", sp.word));
-                }
-                list
-            })
-            .unwrap_or_default();
+        let mut existing_titles: Vec<String> = analysis
+            .consistency
+            .issues
+            .iter()
+            .filter(|i| i.category != IssueCategory::AiReview)
+            .map(|i| i.title.clone())
+            .collect();
+        for sp in analysis.spelling.issues.iter()
+            .filter(|s| s.kind != crate::spellcheck::SpellErrorKind::AiSpelling)
+            .take(10)
+        {
+            existing_titles.push(format!("คำผิด: {}", sp.word));
+        }
 
         let ai_res = run_ai_single_doc_audit(
             &cfg,
@@ -716,9 +705,6 @@ impl DocCheckerEngine {
             &existing_titles,
         )?;
 
-        let mut analysis = self
-            .last_analysis()
-            .ok_or_else(|| "ไม่พบผลตรวจล่าสุด".to_string())?;
         // ลบผล AI เก่าของรอบก่อนหน้า (ทั้งในแท็บสอดคล้องและแท็บคำผิด) แล้วรวมผล AI รอบใหม่เข้าไป
         analysis
             .consistency
@@ -734,25 +720,20 @@ impl DocCheckerEngine {
         analysis.consistency.issue_count = analysis.consistency.issues.len();
 
         // นำคำสะกดผิดจาก AI ไปรวมในแท็บ "คำผิด" โดยไม่ซ้ำกับคำที่ระบบออฟไลน์จับไว้แล้ว
-        let mut added_spell = 0usize;
-        for ai_sp in ai_res.spelling_issues {
-            let dup_local = analysis.spelling.issues.iter().any(|existing| {
-                existing.block_index == ai_sp.block_index
-                    && (existing.word == ai_sp.word
-                        || existing.word.contains(&ai_sp.word)
-                        || ai_sp.word.contains(&existing.word))
-            });
-            if !dup_local {
-                analysis.spelling.issues.push(ai_sp);
-                added_spell += 1;
-            }
-        }
+        let proposed_count = ai_res.spelling_issues.len();
+        let mut allowed = self.custom_words_sorted();
+        allowed.extend(spellcheck::build_profile_allowed_words(Some(&profile)));
+        let added_spell = ai_auditor::merge_spelling(
+            &mut analysis.spelling.issues,
+            ai_res.spelling_issues,
+            &cached.blocks,
+            &allowed,
+        );
         analysis.spelling.issue_count = analysis.spelling.issues.len();
         for (i, sp) in analysis.spelling.issues.iter_mut().enumerate() {
             sp.id = format!("SPELL-{:03}", i + 1);
         }
 
-        let added_total = added_cons + added_spell;
         let added_detail = match (added_cons, added_spell) {
             (c, s) if c > 0 && s > 0 => format!("+{c} สอดคล้อง · +{s} คำผิด"),
             (0, s) if s > 0 => format!("+{s} คำผิด"),
@@ -760,12 +741,15 @@ impl DocCheckerEngine {
             _ => "+0 จุด".to_string(),
         };
 
-        if let Ok(mut last) = self.last_analysis.write() {
-            *last = Some(analysis.clone());
-        }
-        let summary_line = if ai_res.summary.trim().is_empty() {
+        let summary_line = if ai_res.summary.trim().is_empty() || added_spell < proposed_count {
+            // Avoid repeating a suggestion that was filtered out by the user dictionary.
+            let coverage = if ai_res.partial {
+                " · ตรวจเฉพาะบางส่วนของเอกสารยาว"
+            } else {
+                ""
+            };
             format!(
-                "AI ({}) ตรวจเสร็จใน {} ms · พบเพิ่ม {} ({added_total} จุด)",
+                "AI ({}) ตรวจเสร็จใน {} ms · {}{coverage}",
                 ai_res.model_used, ai_res.elapsed_ms, added_detail
             )
         } else {
@@ -777,17 +761,30 @@ impl DocCheckerEngine {
                 ai_res.summary.trim()
             )
         };
-        if let Ok(mut s) = self.last_ai_summary.write() {
-            *s = Some(summary_line.clone());
-        }
+        self.store_ai_review(&cached, &analysis, &summary_line)?;
         Ok((analysis, summary_line))
+    }
+
+    fn store_ai_review(
+        &self,
+        source: &Arc<CachedBlocks>,
+        analysis: &FullAnalysisResult,
+        summary: &str,
+    ) -> Result<(), String> {
+        let mut current = self.current.write().map_err(|_| "บันทึกผลตรวจไม่ได้")?;
+        let review = current.as_mut()
+            .filter(|r| Arc::ptr_eq(&r.source, source))
+            .ok_or(STALE_REVIEW)?;
+        review.analysis = analysis.clone();
+        review.ai_summary = Some(summary.to_owned());
+        Ok(())
     }
 
     /// อ่านรายการเอกสารในชุดตรวจข้ามเอกสาร (Layer 4)
     pub fn cross_doc_entries(&self) -> Vec<CrossDocEntry> {
-        self.cross_doc_entries
+        self.bundle
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.entries.clone())
             .unwrap_or_default()
     }
 
@@ -803,10 +800,7 @@ impl DocCheckerEngine {
     }
 
     pub fn last_cross_report(&self) -> Option<CrossDocumentReport> {
-        self.last_cross_report
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
+        Some(self.bundle.read().ok()?.review.as_ref()?.report.clone())
     }
 
     /// เพิ่มไฟล์หรือโฟลเดอร์เข้าชุดตรวจข้ามเอกสาร (Layer 4) แล้ววิเคราะห์ทันที
@@ -821,77 +815,76 @@ impl DocCheckerEngine {
         &self,
         new_entries: Vec<CrossDocEntry>,
     ) -> Result<CrossDocumentReport, String> {
-        let all_entries = {
-            let mut g = self
-                .cross_doc_entries
-                .write()
-                .map_err(|_| "อัปเดตชุดเอกสารไม่สำเร็จ".to_string())?;
+        self.update_bundle(false, |entries| {
             for entry in new_entries {
-                let k = entry.key();
-                if let Some(pos) = g.iter().position(|existing| existing.key() == k) {
-                    // อัปเดตบล็อกสดใหม่หากเป็นเอกสารเดิมที่เปิดอยู่
-                    g[pos] = entry;
+                let key = entry.key();
+                if let Some(old) = entries.iter_mut().find(|e| e.key() == key) {
+                    *old = entry;
                 } else {
-                    g.push(entry);
+                    entries.push(entry);
                 }
             }
-            g.clone()
-        };
-        self.run_cross_document_entries_audit(&all_entries)
+        })
     }
 
-    /// ลบเอกสารออกจากชุดตรวจข้ามเอกสาร (Layer 4)
     pub fn remove_cross_doc_path(&self, index: usize) -> Result<CrossDocumentReport, String> {
-        let all_entries = {
-            let mut g = self
-                .cross_doc_entries
-                .write()
-                .map_err(|_| "อัปเดตชุดเอกสารไม่สำเร็จ".to_string())?;
-            if index < g.len() {
-                g.remove(index);
+        self.update_bundle(false, |entries| {
+            if index < entries.len() {
+                entries.remove(index);
             }
-            g.clone()
-        };
-        self.run_cross_document_entries_audit(&all_entries)
+        })
     }
 
-    /// ล้างชุดตรวจข้ามเอกสาร (Layer 4)
     pub fn clear_cross_doc_paths(&self) {
-        if let Ok(mut g) = self.cross_doc_entries.write() {
-            g.clear();
-        }
-        if let Ok(mut r) = self.last_cross_report.write() {
-            *r = None;
+        if let Ok(mut state) = self.bundle.write() {
+            state.revision += 1;
+            state.entries.clear();
+            state.review = None;
         }
     }
 
-    /// รันการตรวจ Layer 4 ข้ามเอกสารทั้งหมดจากรายการพาธไฟล์ (CLI & Tests)
     pub fn run_cross_document_audit(&self, paths: &[PathBuf]) -> Result<CrossDocumentReport, String> {
-        let entries: Vec<CrossDocEntry> = paths.iter().cloned().map(CrossDocEntry::File).collect();
+        let entries: Vec<_> = paths.iter().cloned().map(CrossDocEntry::File).collect();
         self.run_cross_document_entries_audit(&entries)
     }
 
-    /// รันการตรวจ Layer 4 ข้ามเอกสารทั้งหมด (รองรับทั้งไฟล์บนดิสก์และเอกสารที่กำลังเปิดอยู่สดๆ)
     pub fn run_cross_document_entries_audit(
         &self,
         entries: &[CrossDocEntry],
     ) -> Result<CrossDocumentReport, String> {
-        let inputs = self.materialize_cross_inputs(entries, false)?;
-        let report = analyze_cross_document_bundle(&inputs);
-        if let Ok(mut r) = self.last_cross_report.write() {
-            *r = Some(report.clone());
-        }
-        Ok(report)
+        self.update_bundle(false, |current| *current = entries.to_vec())
     }
 
-    /// รีเฟรชชุดเอกสาร Layer 4 (อ่านไฟล์บนดิสก์ใหม่ + ดึงข้อความสดใหม่จากเอกสารที่เปิดอยู่)
     pub fn refresh_cross_doc_bundle(&self) -> Result<CrossDocumentReport, String> {
-        let entries = self.cross_doc_entries();
-        let inputs = self.materialize_cross_inputs(&entries, true)?;
+        self.update_bundle(true, |_| {})
+    }
+
+    fn update_bundle(
+        &self,
+        refresh_live: bool,
+        change: impl FnOnce(&mut Vec<CrossDocEntry>),
+    ) -> Result<CrossDocumentReport, String> {
+        let (entries, revision) = {
+            let mut state = self.bundle.write().map_err(|_| "อัปเดตชุดเอกสารไม่สำเร็จ")?;
+            change(&mut state.entries);
+            state.revision += 1;
+            state.review = None;
+            (state.entries.clone(), state.revision)
+        };
+        // Office and disk access must not hold a UI lock. Reuse these exact blocks
+        // for AI so a refreshed live document cannot revert to its initial text.
+        let inputs = Arc::new(self.materialize_cross_inputs(&entries, refresh_live)?);
         let report = analyze_cross_document_bundle(&inputs);
-        if let Ok(mut r) = self.last_cross_report.write() {
-            *r = Some(report.clone());
+        let mut state = self.bundle.write().map_err(|_| "บันทึกผลตรวจไม่ได้")?;
+        if state.revision != revision {
+            return Err(STALE_REVIEW.into());
         }
+        for (entry, input) in state.entries.iter_mut().zip(inputs.iter()) {
+            if let CrossDocEntry::LiveApp { blocks, .. } = entry {
+                blocks.clone_from(&input.blocks);
+            }
+        }
+        state.review = Some(BundleReview { inputs, report: report.clone() });
         Ok(report)
     }
 
@@ -901,27 +894,19 @@ impl DocCheckerEngine {
         if !cfg.is_ready() {
             return Err("ยังไม่ได้เปิดใช้งานหรือใส่ AI API Key (ไปที่ ตั้งค่า > AI API)".to_string());
         }
-        let entries = self.cross_doc_entries();
-        if entries.len() < 2 {
-            return Err("กรุณาเพิ่มเอกสารอย่างน้อย 2 ฉบับในชุด L4 ก่อนตรวจด้วย AI".to_string());
-        }
-        let inputs = self.materialize_cross_inputs(&entries, false)?;
+        let (inputs, mut report) = {
+            let state = self.bundle.read().map_err(|_| "อ่านชุดเอกสารไม่สำเร็จ")?;
+            let review = state.review.as_ref()
+                .filter(|r| r.inputs.len() >= 2)
+                .ok_or("กรุณาตรวจชุดเอกสารอย่างน้อย 2 ฉบับก่อนใช้ AI")?;
+            (Arc::clone(&review.inputs), review.report.clone())
+        };
         let profile = self.master_profile();
-        let existing_titles: Vec<String> = self
-            .last_cross_report()
-            .map(|r| {
-                r.issues
-                    .into_iter()
-                    .filter(|i| i.category != IssueCategory::AiReview)
-                    .map(|i| i.title)
-                    .collect()
-            })
-            .unwrap_or_default();
-
+        let existing_titles: Vec<String> = report.issues.iter()
+            .filter(|i| i.category != IssueCategory::AiReview)
+            .map(|i| i.title.clone())
+            .collect();
         let ai_res = run_ai_cross_doc_audit(&cfg, &inputs, &profile, &existing_titles)?;
-        let mut report = self
-            .last_cross_report()
-            .unwrap_or_else(|| analyze_cross_document_bundle(&inputs));
         report
             .issues
             .retain(|i| i.category != IssueCategory::AiReview);
@@ -929,9 +914,7 @@ impl DocCheckerEngine {
         report.issues.extend(ai_res.issues);
         report.issue_count = report.issues.len();
 
-        if let Ok(mut r) = self.last_cross_report.write() {
-            *r = Some(report.clone());
-        }
+        self.store_bundle_review(&inputs, &report)?;
         let summary = format!(
             "AI ข้ามเอกสาร ({}, {} ms · +{} จุด): {}",
             ai_res.model_used,
@@ -944,6 +927,19 @@ impl DocCheckerEngine {
             }
         );
         Ok((report, summary))
+    }
+
+    fn store_bundle_review(
+        &self,
+        inputs: &Arc<Vec<CrossDocInput>>,
+        report: &CrossDocumentReport,
+    ) -> Result<(), String> {
+        let mut state = self.bundle.write().map_err(|_| "บันทึกผลตรวจไม่ได้")?;
+        let review = state.review.as_mut()
+            .filter(|r| Arc::ptr_eq(&r.inputs, inputs))
+            .ok_or(STALE_REVIEW)?;
+        review.report = report.clone();
+        Ok(())
     }
 
     fn materialize_cross_inputs(
@@ -1202,14 +1198,15 @@ impl DocCheckerEngine {
 
     /// ตรวจซ้ำจากแคชในหน่วยความจำ (~2ms) หากไม่มีค่อยอ่านจากดิสก์
     pub fn reanalyze_cached_or_current(&self) -> Result<Option<FullAnalysisResult>, String> {
-        let cached = self.last_blocks.read().ok().and_then(|g| g.clone());
+        let cached = self.current.read().ok()
+            .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.source)));
         if let Some(c) = cached {
             let res = self.analyze_blocks(
                 &c.blocks,
-                c.file_path,
-                c.file_name,
+                c.file_path.clone(),
+                c.file_name.clone(),
                 c.format,
-                c.summary_label,
+                c.summary_label.clone(),
             )?;
             return Ok(Some(res));
         }
@@ -1301,17 +1298,13 @@ impl DocCheckerEngine {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        if let Ok(mut cached) = self.last_blocks.write() {
-            let mut owned_blocks = blocks.to_vec();
-            owned_blocks.shrink_to_fit();
-            *cached = Some(CachedBlocks {
-                file_path: file_path.clone(),
-                file_name: file_name.clone(),
-                format,
-                summary_label: summary_label.clone(),
-                blocks: owned_blocks,
-            });
-        }
+        let source = Arc::new(CachedBlocks {
+            file_path: file_path.clone(),
+            file_name: file_name.clone(),
+            format,
+            summary_label: summary_label.clone(),
+            blocks: blocks.to_vec(),
+        });
 
         let result = FullAnalysisResult {
             file_path,
@@ -1325,12 +1318,11 @@ impl DocCheckerEngine {
             spelling,
         };
 
-        if let Ok(mut last) = self.last_analysis.write() {
-            *last = Some(result.clone());
-        }
-        if let Ok(mut ai_sum) = self.last_ai_summary.write() {
-            *ai_sum = None;
-        }
+        *self.current.write().map_err(|_| "บันทึกผลตรวจไม่ได้")? = Some(DocumentReview {
+            source,
+            analysis: result.clone(),
+            ai_summary: None,
+        });
 
         Ok(result)
     }
@@ -1519,5 +1511,52 @@ mod integration_tests {
             .issues
             .iter()
             .any(|i| i.word == "อนุญาติ" && i.source_part == "excel:งบประมาณ2569|5"));
+    }
+
+    fn test_engine(name: &str) -> DocCheckerEngine {
+        let path = std::env::temp_dir().join(format!("doc-checker-{}-{name}", std::process::id()));
+        DocCheckerEngine::with_config_dir(path)
+    }
+
+    #[test]
+    fn rejects_late_ai_results_after_rechecking_the_same_source() {
+        let engine = test_engine("recheck");
+        let old = engine.analyze_free_text("โอกาศ", "ข้อความ").unwrap();
+        let source = engine.current.read().unwrap().as_ref().unwrap().source.clone();
+        engine.store_ai_review(&source, &old, "รอบแรก").unwrap();
+        assert_eq!(engine.last_ai_summary().as_deref(), Some("รอบแรก"));
+        engine.analyze_free_text("โอกาส", "ข้อความ").unwrap();
+        assert_eq!(engine.store_ai_review(&source, &old, "ผลเก่า").unwrap_err(), STALE_REVIEW);
+        assert_eq!(engine.last_analysis().unwrap().spelling.issue_count, 0);
+        assert!(engine.last_ai_summary().is_none());
+    }
+
+    #[test]
+    fn clearing_or_refreshing_a_bundle_invalidates_its_ai_request() {
+        let engine = test_engine("bundle");
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample_docs");
+        let report = engine.run_cross_document_audit(&[
+            docs.join("ตัวอย่าง_บันทึกข้อความ_ทดสอบ.docx"),
+            docs.join("ตัวอย่าง_งบประมาณ_ทดสอบ.xlsx"),
+        ]).unwrap();
+        let inputs = engine.bundle.read().unwrap().review.as_ref().unwrap().inputs.clone();
+        engine.store_bundle_review(&inputs, &report).unwrap();
+        engine.refresh_cross_doc_bundle().unwrap();
+        assert_eq!(engine.store_bundle_review(&inputs, &report).unwrap_err(), STALE_REVIEW);
+        engine.clear_cross_doc_paths();
+        assert_eq!(engine.store_bundle_review(&inputs, &report).unwrap_err(), STALE_REVIEW);
+        assert!(engine.last_cross_report().is_none());
+    }
+
+    #[test]
+    fn groups_all_locations_but_preserves_context_specific_corrections() {
+        let engine = test_engine("groups");
+        let mut review = engine.analyze_free_text(&"โอกาศ ".repeat(11), "ตัวอย่าง").unwrap();
+        assert_eq!(review.grouped_spelling_issues()[0].all_occurrences.len(), 11);
+        review.spelling.issues[10].suggestions = vec!["อีกคำ".into()];
+        let groups = review.grouped_spelling_issues();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].all_occurrences.len(), 10);
+        assert_eq!(groups[1].primary.occurrence_index, 11);
     }
 }

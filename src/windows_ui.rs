@@ -1,9 +1,9 @@
-//! 100% Pure Rust Native Windows UI v5.1 (iced 0.13 + cosmic-text HarfBuzz Thai Shaping + tiny-skia)
+//! 100% Pure Rust Native Windows UI (iced 0.13 + cosmic-text HarfBuzz Thai Shaping + tiny-skia)
 //!
 //! ออกแบบสำหรับ Windows 10 / 11 (x86_64) โดยเฉพาะ:
 //! - ใช้ `tiny-skia` software renderer (รันได้ลื่นบนเครื่องสำนักงานทุกสเปก แม้ไม่มีการ์ดจอแยกหรือไดรเวอร์ Vulkan/DX12)
 //! - ใช้ `cosmic-text` + `Leelawadee UI` จัดวางสระและวรรณยุกต์ภาษาไทยสมบูรณ์แบบไม่ซ้อนทับ
-//! - ความสามารถครบเท่า macOS v5.1.0: ตรวจเอกสาร 4 ชั้น (L1–L4), คำนวณเงิน/วันไป-กลับ, ดึงเอกสารที่เปิดอยู่สดใน
+//! - ตรวจเอกสาร 4 ชั้น (L1–L4), คำนวณเงิน/วันไป-กลับ, ดึงเอกสารที่เปิดอยู่สดใน
 //!   Microsoft Word / Excel / PowerPoint ผ่าน COM Automation, ลากไฟล์/โฟลเดอร์วาง, ปักหมุดทับหน้าต่างอื่น,
 //!   ส่งออกรายงาน `.md`, และเชื่อมต่อ AI API เสริม (Gemini / OpenAI / Claude / Custom–Ollama)
 
@@ -19,6 +19,7 @@ use crate::spellcheck::SpellErrorKind;
 use crate::universal_parser::{
     detect_format_from_path, human_location_label, DocumentFormat, SUPPORTED_EXTENSIONS,
 };
+use crate::ui_design::{self, EMPTY_HINT, EMPTY_TITLE, TEXT_HINT, WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::watcher::DocxWatcherHandle;
 use crate::win_icons::{win_icon, WinIconKind};
 use crate::win_tray::{
@@ -37,7 +38,7 @@ use crate::{
 };
 use iced::advanced::widget as adv_widget;
 use iced::widget::{
-    button, column, container, horizontal_space, image as iced_image, row, scrollable, stack, text,
+    button, column, container, horizontal_space, image as iced_image, row, scrollable, stack, text as iced_text,
     text_editor, text_input, tooltip, Column, Row,
 };
 use iced::{
@@ -51,10 +52,67 @@ use std::time::{Duration, Instant};
 
 const THAI_FONT: Font = Font::with_name("Leelawadee UI");
 
+type WinPalette = ui_design::Palette<Color>;
+const THAI_BOLD: Font = Font {
+    weight: iced::font::Weight::Bold,
+    ..THAI_FONT
+};
+
+// iced defaults to basic shaping for labels. Thai needs combining marks and font
+// fallback, and long spans without spaces must still fit a narrow panel.
+fn text<'a>(value: impl iced_text::IntoFragment<'a>) -> iced_text::Text<'a> {
+    iced_text(value)
+        .shaping(iced_text::Shaping::Advanced)
+        .wrapping(iced_text::Wrapping::WordOrGlyph)
+        .line_height(1.45)
+}
+
+// TextInput already uses advanced shaping. Allow enough height for tone marks.
+fn field(
+    id: &'static str,
+    placeholder: &str,
+    value: &str,
+    on_input: fn(String) -> Msg,
+    secure: bool,
+) -> Element<'static, Msg> {
+    let input = text_input(placeholder, value)
+        .id(text_input::Id::new(id))
+        .on_input(on_input)
+        .on_paste(move |v| Msg::NativeInputPasted(id, v))
+        .secure(secure)
+        .size(13)
+        .width(Length::Fill)
+        .font(THAI_FONT)
+        .line_height(1.5)
+        .padding([6, 9])
+        .style(|theme, status| {
+            let p = WinPalette::new(matches!(theme, Theme::Dark), Color::from_rgba);
+            text_input::Style {
+                background: Background::Color(p.card_bg),
+                border: field_border(p, status == text_input::Status::Focused),
+                value: p.ink_primary,
+                placeholder: p.ink_muted,
+                selection: p.accent_soft,
+                icon: p.ink_secondary,
+            }
+        });
+    // A separate layer clips long URLs and keys. The 0.13 software renderer
+    // does not clip paragraphs to the TextInput viewport by itself.
+    stack![horizontal_space().height(32), input].into()
+}
+
+fn field_border(p: WinPalette, focused: bool) -> Border {
+    Border {
+        color: if focused { p.accent } else { p.border_strong },
+        width: if focused { 1.5 } else { 1.0 },
+        radius: 8.0.into(),
+    }
+}
+
 pub fn run_app() {
     let icon = load_window_icon();
     let settings = window::Settings {
-        size: iced::Size::new(424.0, 748.0),
+        size: iced::Size::new(WINDOW_WIDTH, WINDOW_HEIGHT),
         min_size: Some(iced::Size::new(360.0, 540.0)),
         level: window::Level::AlwaysOnTop,
         exit_on_close_request: false,
@@ -300,7 +358,7 @@ enum Msg {
     WinShortcutTriggered(WinShortcut),
     WinShortcutOnFocused(WinShortcut, Option<adv_widget::Id>),
     // Responsive layout & customizable global hotkeys
-    WindowResized(f32),
+    WindowResized(iced::Size),
     StartRecordShortcut(ShortcutAction),
     CancelRecordShortcut,
     ShortcutKeyPressed {
@@ -353,6 +411,7 @@ struct DocCheckerWin {
     startup_enabled: bool,
     // Responsive layout & customizable global hotkeys
     window_width: f32,
+    window_height: f32,
     shortcuts: ShortcutConfig,
     recording_shortcut: Option<ShortcutAction>,
     shortcut_warnings: Vec<String>,
@@ -436,7 +495,8 @@ impl DocCheckerWin {
             header_logo: load_header_logo_handle(),
             is_hidden_to_tray: false,
             startup_enabled: is_windows_startup_enabled(),
-            window_width: 424.0,
+            window_width: WINDOW_WIDTH,
+            window_height: WINDOW_HEIGHT,
             shortcuts,
             recording_shortcut: None,
             shortcut_warnings,
@@ -495,7 +555,7 @@ impl DocCheckerWin {
                     Some(Msg::FileDropped(path))
                 }
                 iced::Event::Window(window::Event::Resized(size)) => {
-                    Some(Msg::WindowResized(size.width))
+                    Some(Msg::WindowResized(size))
                 }
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     physical_key: keyboard::key::Physical::Code(code),
@@ -510,7 +570,7 @@ impl DocCheckerWin {
                     Some(Msg::FileDropped(path))
                 }
                 iced::Event::Window(window::Event::Resized(size)) => {
-                    Some(Msg::WindowResized(size.width))
+                    Some(Msg::WindowResized(size))
                 }
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
@@ -566,6 +626,16 @@ impl DocCheckerWin {
         } else {
             Subscription::batch([drops_and_keys, close_reqs, tray_sub])
         }
+    }
+
+    fn set_analysis(&mut self, result: FullAnalysisResult) {
+        if self.category_filter.is_some_and(|cat| {
+            !result.consistency.issues.iter().any(|i| i.category == cat)
+        }) {
+            self.category_filter = None;
+        }
+        self.analysis = Some(result);
+        self.ai_summary = self.engine.last_ai_summary();
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
@@ -673,6 +743,7 @@ impl DocCheckerWin {
         self.s_ai_enabled = ai.enabled;
         self.s_ai_auto = ai.auto_run_after_local;
         self.s_ai_provider = ai.provider;
+        self.s_ai_show_key = false;
         self.s_ai_key = ai.api_key.clone();
         self.s_ai_model = ai.effective_model().to_string();
         self.s_ai_endpoint = ai.effective_endpoint().to_string();
@@ -738,20 +809,22 @@ impl DocCheckerWin {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        if matches!(msg, Msg::RunAiSingleDoc | Msg::RunAiCrossDoc)
+            && self.is_ai_running
+        {
+            return Task::none();
+        }
         if matches!(
             &msg,
             Msg::DetectActiveApp
                 | Msg::PickFiles(_)
                 | Msg::PickFolderForL4
-                | Msg::RefreshCurrent
                 | Msg::SaveReportMarkdown
                 | Msg::JumpTo { .. }
                 | Msg::ReplaceInApp { .. }
                 | Msg::L4PullAllOpen
                 | Msg::L4AddActiveApp
                 | Msg::L4RemoveEntry(_)
-                | Msg::RunAiSingleDoc
-                | Msg::RunAiCrossDoc
                 | Msg::TestAiConnection
         ) {
             self.bg_pending = self.bg_pending.saturating_add(1);
@@ -782,11 +855,14 @@ impl DocCheckerWin {
                             if let Some(m) = mode_override {
                                 self.sync_mode_label = m;
                             }
-                            self.analysis = Some(result);
-                            self.ai_summary = self.engine.last_ai_summary();
-                            if self.active_tab >= 2 {
+                            if result.format == Some(DocumentFormat::FreeText) {
+                                self.active_tab = usize::from(
+                                    result.consistency.issue_count == 0 && result.spelling.issue_count > 0,
+                                );
+                            } else if self.active_tab >= 2 {
                                 self.active_tab = 0;
                             }
+                            self.set_analysis(result);
                             if let Some((m, t)) = toast {
                                 self.set_toast(m, t);
                             }
@@ -806,12 +882,13 @@ impl DocCheckerWin {
                             toast,
                         } => {
                             self.is_ai_running = false;
-                            if let Some(a) = updated_single {
-                                self.analysis = Some(a);
-                                self.ai_summary = self.engine.last_ai_summary();
+                            if updated_single.is_some() {
+                                if let Some(result) = self.engine.last_analysis() {
+                                    self.set_analysis(result);
+                                }
                             }
-                            if let Some(r) = updated_cross {
-                                self.cross_report = Some(r);
+                            if updated_cross.is_some() {
+                                self.cross_report = self.engine.last_cross_report();
                             }
                             self.set_toast(toast.0, toast.1);
                         }
@@ -970,6 +1047,7 @@ impl DocCheckerWin {
 
             Msg::CloseSettings => {
                 self.recording_shortcut = None;
+                self.s_ai_show_key = false;
                 self.show_settings = false;
                 Task::none()
             }
@@ -993,11 +1071,11 @@ impl DocCheckerWin {
                         .set_title("เลือกไฟล์เอกสาร (เลือกหลายไฟล์พร้อมกันเพื่อตรวจชุด L4)")
                         .add_filter("เอกสารที่รองรับ", SUPPORTED_EXTENSIONS)
                         .pick_files();
-                    if let Some(paths) = picked {
-                        if !paths.is_empty() {
-                            let _ = tx.send(BgEvent::FilesPicked { paths, force_cross });
-                        }
-                    }
+                    let event = match picked {
+                        Some(paths) if !paths.is_empty() => BgEvent::FilesPicked { paths, force_cross },
+                        _ => BgEvent::NoOp,
+                    };
+                    let _ = tx.send(event);
                 });
                 Task::none()
             }
@@ -1013,6 +1091,8 @@ impl DocCheckerWin {
                             paths: vec![folder],
                             force_cross: true,
                         });
+                    } else {
+                        let _ = tx.send(BgEvent::NoOp);
                     }
                 });
                 Task::none()
@@ -1022,6 +1102,7 @@ impl DocCheckerWin {
                 if self.active_tab == 3 {
                     return self.update(Msg::RunFreeTextCheck);
                 }
+                self.bg_pending = self.bg_pending.saturating_add(1);
                 if self.active_tab == 2 {
                     let eng = Arc::clone(&self.engine);
                     let tx = self.bg_tx.clone();
@@ -1185,6 +1266,8 @@ impl DocCheckerWin {
                                 ));
                             }
                         }
+                    } else {
+                        let _ = tx.send(BgEvent::NoOp);
                     }
                 });
                 Task::none()
@@ -1216,7 +1299,7 @@ impl DocCheckerWin {
                     self.profile = self.engine.master_profile();
                     self.ai_summary = self.engine.last_ai_summary();
                     if let Some(a) = updated {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                         self.visible_card_limit = 25;
                     }
                 }
@@ -1389,7 +1472,7 @@ impl DocCheckerWin {
                 match self.engine.add_custom_word(&w) {
                     Ok(maybe) => {
                         if let Some(a) = maybe {
-                            self.analysis = Some(a);
+                            self.set_analysis(a);
                         }
                         self.custom_words = self.engine.custom_words_sorted();
                         self.set_toast(format!("เพิ่ม \"{w}\" เข้าพจนานุกรมแล้ว"), ToastTone::Success);
@@ -1402,7 +1485,7 @@ impl DocCheckerWin {
             Msg::RemoveCustomWord(w) => {
                 if let Ok(maybe) = self.engine.remove_custom_word(&w) {
                     if let Some(a) = maybe {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                     }
                     self.custom_words = self.engine.custom_words_sorted();
                     self.set_toast(format!("ลบ \"{w}\" แล้ว"), ToastTone::Info);
@@ -1563,10 +1646,8 @@ impl DocCheckerWin {
                     );
                     return Task::none();
                 }
-                if self.is_ai_running {
-                    return Task::none();
-                }
                 self.is_ai_running = true;
+                self.bg_pending = self.bg_pending.saturating_add(1);
                 self.set_toast(
                     format!("กำลังตรวจลึกด้วย AI ({})...", self.ai_config.effective_model()),
                     ToastTone::Ai,
@@ -1599,10 +1680,8 @@ impl DocCheckerWin {
                     self.show_settings = true;
                     return Task::none();
                 }
-                if self.is_ai_running {
-                    return Task::none();
-                }
                 self.is_ai_running = true;
+                self.bg_pending = self.bg_pending.saturating_add(1);
                 self.set_toast(
                     format!(
                         "กำลังตรวจข้ามเอกสาร L4 ด้วย AI ({})...",
@@ -1640,6 +1719,7 @@ impl DocCheckerWin {
             Msg::SelectSettingsTab(t) => {
                 self.recording_shortcut = None;
                 self.settings_tab = t.min(4);
+                self.s_ai_show_key = false;
                 if self.settings_tab == 4 {
                     self.shortcut_warnings = last_windows_hotkey_warnings();
                 }
@@ -1720,7 +1800,7 @@ impl DocCheckerWin {
                 if let Ok(maybe) = self.engine.save_master_profile(profile.clone()) {
                     self.profile = profile;
                     if let Some(a) = maybe {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                     }
                     self.set_toast(format!("เพิ่มหัวข้อ \"{topic}\" แล้ว"), ToastTone::Success);
                 }
@@ -1730,7 +1810,7 @@ impl DocCheckerWin {
                 if let Ok(maybe) = self.engine.remove_custom_rule(idx) {
                     self.profile = self.engine.master_profile();
                     if let Some(a) = maybe {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                     }
                     self.set_toast("ลบหัวข้อ Master แล้ว", ToastTone::Info);
                 }
@@ -1773,7 +1853,7 @@ impl DocCheckerWin {
                 if let Ok(maybe) = self.engine.save_master_profile(profile.clone()) {
                     self.profile = profile;
                     if let Some(a) = maybe {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                     }
                     self.set_toast(format!("เพิ่ม \"{name}\" เข้าทำเนียบแล้ว"), ToastTone::Success);
                 }
@@ -1783,7 +1863,7 @@ impl DocCheckerWin {
                 if let Ok(maybe) = self.engine.remove_staff_member(idx) {
                     self.profile = self.engine.master_profile();
                     if let Some(a) = maybe {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                     }
                     self.set_toast("ลบบุคลากรออกจากทำเนียบแล้ว", ToastTone::Info);
                 }
@@ -1811,9 +1891,22 @@ impl DocCheckerWin {
                 Task::none()
             }
             Msg::SelectAiProvider(p) => {
+                if self.s_ai_provider == p {
+                    return Task::none();
+                }
                 self.s_ai_provider = p;
-                self.s_ai_model = p.default_model().to_string();
-                self.s_ai_endpoint = p.default_endpoint().to_string();
+                self.s_ai_show_key = false;
+                // Never prefill a new provider with a different provider's key.
+                if self.ai_config.provider == p {
+                    self.s_ai_key = self.ai_config.api_key.clone();
+                    self.s_ai_model = self.ai_config.effective_model().to_string();
+                    self.s_ai_endpoint = self.ai_config.effective_endpoint().to_string();
+                } else {
+                    self.s_ai_key.clear();
+                    self.s_ai_model = p.default_model().to_string();
+                    self.s_ai_endpoint = p.default_endpoint().to_string();
+                }
+                self.s_ai_test_status = "ยังไม่ได้ทดสอบการเชื่อมต่อ".to_string();
                 Task::none()
             }
             Msg::SetAiKey(v) => {
@@ -1839,15 +1932,13 @@ impl DocCheckerWin {
                     return Task::none();
                 }
                 let len = cleaned.chars().count();
-                let preview: String = cleaned.chars().take(6).collect();
                 self.s_ai_key = cleaned;
-                self.s_ai_enabled = true;
                 self.last_select_all_id = None;
                 self.s_ai_test_status = format!(
-                    "วาง API Key แล้ว ({preview}... ความยาว {len} ตัวอักษร) — กด 'ทดสอบการเชื่อมต่อ API' หรือ 'บันทึกและตรวจใหม่'"
+                    "วาง API Key แล้ว ({len} ตัวอักษร) — กด 'ทดสอบการเชื่อมต่อ API' หรือ 'บันทึกและตรวจใหม่'"
                 );
                 self.set_toast(
-                    format!("วาง API Key แล้ว ({len} ตัวอักษร) และเปิดใช้งาน AI ให้อัตโนมัติ"),
+                    format!("วาง API Key แล้ว ({len} ตัวอักษร)"),
                     ToastTone::Success,
                 );
                 text_input::move_cursor_to_end(text_input::Id::new("s_ai_key"))
@@ -1894,7 +1985,6 @@ impl DocCheckerWin {
                         .chars()
                         .filter(|c| !c.is_control() && !c.is_whitespace())
                         .collect();
-                    self.s_ai_enabled = true;
                 }
                 Task::none()
             }
@@ -1959,13 +2049,7 @@ impl DocCheckerWin {
                     return Task::none();
                 }
 
-                // กรณีอยู่หน้าตั้งค่า AI API แล้วผู้ใช้กด Ctrl+V โดยยังไม่ทันคลิกเข้ากล่อง API Key -> วางให้ทันที!
-                let target_field = match matched_field {
-                    Some(f) => Some(f),
-                    None if self.show_settings && self.settings_tab == 3 => Some("s_ai_key"),
-                    None => None,
-                };
-                let Some(field) = target_field else {
+                let Some(field) = matched_field else {
                     return Task::none();
                 };
 
@@ -2001,11 +2085,9 @@ impl DocCheckerWin {
                             self.set_input_field(field, merged);
                         }
                         if field == "s_ai_key" {
-                            self.s_ai_enabled = true;
                             let len = self.s_ai_key.chars().count();
-                            let preview: String = self.s_ai_key.chars().take(6).collect();
                             self.s_ai_test_status = format!(
-                                "วาง API Key แล้ว ({preview}... ความยาว {len} ตัวอักษร) — กด 'ทดสอบการเชื่อมต่อ API' ได้เลย"
+                                "วาง API Key แล้ว ({len} ตัวอักษร) — กด 'ทดสอบการเชื่อมต่อ API' ได้เลย"
                             );
                             self.set_toast(
                                 format!("วาง API Key แล้ว ({len} ตัวอักษร)"),
@@ -2054,8 +2136,9 @@ impl DocCheckerWin {
                     }
                 }
             }
-            Msg::WindowResized(w) => {
-                self.window_width = w;
+            Msg::WindowResized(size) => {
+                self.window_width = size.width;
+                self.window_height = size.height;
                 Task::none()
             }
             Msg::StartRecordShortcut(action) => {
@@ -2180,14 +2263,16 @@ impl DocCheckerWin {
             Msg::SaveAllSettings => {
                 let profile = self.build_profile_from_buffers();
                 let ai_cfg = self.build_ai_config_from_buffers();
-                let ai_res = self.engine.save_ai_config(ai_cfg.clone());
-                let prof_res = self.engine.save_master_profile(profile.clone());
-                self.profile = profile;
-                self.ai_config = ai_cfg;
-                self.show_settings = false;
+                let ai_res = self.engine.save_ai_config(ai_cfg);
+                let prof_res = self.engine.save_master_profile(profile);
+                self.profile = self.engine.master_profile();
+                self.ai_config = self.engine.ai_config();
+                self.ai_summary = self.engine.last_ai_summary();
+                self.show_settings = prof_res.is_err() || ai_res.is_err();
+                self.s_ai_show_key = false;
                 match (prof_res, ai_res) {
                     (Ok(Some(a)), Ok(())) => {
-                        self.analysis = Some(a);
+                        self.set_analysis(a);
                         self.set_toast(
                             "บันทึกการตั้งค่าทั้งหมดและตรวจเอกสารใหม่แล้ว",
                             ToastTone::Success,
@@ -2267,12 +2352,12 @@ impl DocCheckerWin {
     }
 
     fn spawn_add_cross_paths(&mut self, paths: Vec<PathBuf>) {
-        self.bg_pending = self.bg_pending.saturating_add(1);
         let expanded = expand_paths_with_folders(paths);
         if expanded.is_empty() {
             self.set_toast("ไม่พบไฟล์เอกสารที่รองรับในรายการที่เลือก", ToastTone::Warning);
             return;
         }
+        self.bg_pending = self.bg_pending.saturating_add(1);
         let added = expanded.len();
         self.active_tab = 2;
         self.set_toast(format!("กำลังวิเคราะห์ชุดเอกสาร ({added} ไฟล์)..."), ToastTone::Info);
@@ -2306,6 +2391,7 @@ impl DocCheckerWin {
         let eng = Arc::clone(&self.engine);
         let tx = self.bg_tx.clone();
         let lbl = label.to_string();
+        eng.set_watcher(None);
         std::thread::spawn(move || match eng.analyze_free_text(&txt, &lbl) {
             Ok(res) => {
                 let msg = format!(
@@ -2330,7 +2416,7 @@ impl DocCheckerWin {
     // ========================================================================
 
     fn view(&self) -> Element<'_, Msg> {
-        let p = WinPalette::for_mode(self.is_dark);
+        let p = WinPalette::new(self.is_dark, Color::from_rgba);
 
         let header = self.view_header(&p);
 
@@ -2369,7 +2455,7 @@ impl DocCheckerWin {
             .into();
 
         if self.show_summary_popup {
-            stack![base, self.view_summary_popup_modal(&p)]
+            stack![base, iced::widget::opaque(self.view_summary_popup_modal(&p))]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -2380,37 +2466,32 @@ impl DocCheckerWin {
 
     fn view_header(&self, p: &WinPalette) -> Element<'_, Msg> {
         let p = *p;
-        let is_compact = self.window_width < 390.0;
+        let is_compact = self.window_width < 400.0;
         let mut left = Row::new().spacing(7).align_y(Alignment::Center);
         if let Some(logo) = &self.header_logo {
             left = left.push(
-                container(
-                    iced_image::Image::new(logo.clone())
-                        .width(Length::Fixed(22.0))
-                        .height(Length::Fixed(22.0)),
-                )
-                .style(|_| container::Style {
-                    border: Border {
-                        radius: 5.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+                iced_image::Image::new(logo.clone())
+                    .width(Length::Fixed(29.0))
+                    .height(Length::Fixed(29.0)),
             );
         }
         left = left.push(
             text("DocChecker TH")
-                .size(if is_compact { 13.5 } else { 14.5 })
+                .font(THAI_BOLD)
+                .size(if is_compact { 13.5 } else { 15.0 })
                 .color(p.ink_primary)
-                .wrapping(text::Wrapping::None),
+                .wrapping(iced_text::Wrapping::None),
         );
 
-        if let Some(fmt) = self.analysis.as_ref().and_then(|a| a.format) {
+        // At the minimum width the toolbar takes precedence over the format badge.
+        if let Some(fmt) = self.analysis.as_ref().and_then(|a| a.format)
+            .filter(|_| self.window_width >= 440.0)
+        {
             let badge = container(
                 text(fmt.short_badge())
                     .size(9.5)
                     .color(p.accent)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(iced_text::Wrapping::None),
             )
             .padding([2, 7])
             .style(move |_| container::Style {
@@ -2523,6 +2604,16 @@ impl DocCheckerWin {
             p,
         );
 
+        let hide_btn = icon_btn(
+            WinIconKind::Close,
+            15.0,
+            "ซ่อนไปที่ถาดระบบ",
+            Color::TRANSPARENT,
+            p.ink_secondary,
+            p.seg_track,
+            Msg::TrayEvent(TrayCommand::ToggleShowHide),
+            p,
+        );
         let bar = row![
             left,
             horizontal_space(),
@@ -2530,14 +2621,15 @@ impl DocCheckerWin {
             export_btn,
             clip_btn,
             theme_btn,
-            cfg_btn
+            cfg_btn,
+            hide_btn
         ]
-        .spacing(3)
+        .spacing(if is_compact { 1 } else { 3 })
         .align_y(Alignment::Center);
 
         container(responsive_center(bar.into(), self.window_width, 980.0))
             .width(Length::Fill)
-            .padding([9, 14])
+            .padding([11, if is_compact { 10 } else { 14 }])
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.header_bg)),
                 border: Border {
@@ -2552,82 +2644,66 @@ impl DocCheckerWin {
 
     fn view_action_bar(&self, p: &WinPalette) -> Element<'_, Msg> {
         let p = *p;
-        let detect = button(
-            row![
-                win_icon(WinIconKind::Sparkles, 14.0, p.primary_fg),
-                text("ตรวจแอปที่เปิด")
-                    .size(12.5)
-                    .color(p.primary_fg)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::FillPortion(5))
-        .padding([9, 12])
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Hovered => blend_color(p.primary_bg, p.accent, 0.14),
-                button::Status::Pressed => blend_color(p.primary_bg, Color::BLACK, 0.12),
-                _ => p.primary_bg,
+        let action = |icon, label, primary, message, portion| {
+            let (bg, fg) = if primary {
+                (p.primary_bg, p.primary_fg)
+            } else {
+                (p.card_bg, p.ink_primary)
             };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: p.primary_fg,
+            button(
+                container(
+                    row![
+                        win_icon(icon, 16.0, fg),
+                        text(label)
+                            .font(THAI_BOLD)
+                            .size(13.0)
+                            .color(fg)
+                            .wrapping(iced_text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .center(Length::Fill),
+            )
+            .width(Length::FillPortion(portion))
+            .height(36)
+            .padding([0, 4])
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(match status {
+                    button::Status::Hovered => blend_color(bg, fg, 0.08),
+                    button::Status::Pressed => blend_color(bg, fg, 0.16),
+                    _ => bg,
+                })),
+                text_color: fg,
                 border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.10),
-                    offset: Vector::new(0.0, 1.0),
-                    blur_radius: 3.0,
-                },
-                ..Default::default()
-            }
-        })
-        .on_press(Msg::DetectActiveApp);
-
-        let pick = button(
-            row![
-                win_icon(WinIconKind::Folder, 14.0, p.ink_primary),
-                text("เปิดไฟล์")
-                    .size(12.5)
-                    .color(p.ink_primary)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::FillPortion(4))
-        .padding([9, 12])
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Hovered => p.seg_track,
-                _ => p.card_bg,
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: p.ink_primary,
-                border: Border {
-                    color: p.card_border,
+                    color: if primary { bg } else { p.card_border },
                     width: 1.0,
-                    radius: 10.0.into(),
+                    radius: 9.0.into(),
                 },
-                shadow: card_shadow(self.is_dark),
                 ..Default::default()
-            }
-        })
-        .on_press(Msg::PickFiles(false));
+            })
+            .on_press(message)
+        };
+        let detect = action(
+            WinIconKind::Document, "ตรวจเอกสารที่เปิด", true, Msg::DetectActiveApp, 56,
+        );
+        let pick = action(WinIconKind::Folder, "เปิดไฟล์", false, Msg::PickFiles(false), 44);
 
+        let can_refresh = match self.active_tab {
+            2 => !self.cross_entries.is_empty(),
+            3 => self.free_text.line_count() > 1
+                || self.free_text.line(0).is_some_and(|line| !line.trim().is_empty()),
+            _ => self.analysis.is_some(),
+        };
+        let icon_color = if can_refresh { p.ink_secondary } else { p.border_strong };
         let refresh_btn = button(
-            container(win_icon(WinIconKind::Refresh, 15.0, p.ink_secondary))
+            container(win_icon(WinIconKind::Refresh, 15.0, icon_color))
                 .width(Length::Fixed(18.0))
                 .height(Length::Fixed(18.0))
                 .align_x(alignment::Horizontal::Center)
                 .align_y(alignment::Vertical::Center),
         )
-        .padding([8, 9])
+        .padding(9)
         .style(move |_, status| {
             let bg = match status {
                 button::Status::Hovered => p.seg_track,
@@ -2642,10 +2718,9 @@ impl DocCheckerWin {
                     radius: 10.0.into(),
                 },
                 shadow: card_shadow(self.is_dark),
-                ..Default::default()
             }
         })
-        .on_press(Msg::RefreshCurrent);
+        .on_press_maybe(can_refresh.then_some(Msg::RefreshCurrent));
 
         let refresh = tooltip(
             refresh_btn,
@@ -2678,171 +2753,61 @@ impl DocCheckerWin {
     }
 
     fn view_mode_bar(&self, p: &WinPalette) -> Element<'_, Msg> {
-        let p = *p;
-        let cur = self.profile.effective_audit_mode();
-        let compact = self.window_width < 395.0;
-        let modes = [
-            (
-                AuditMode::AgencyMaster,
-                4u16,
-                if compact { "Master" } else { "หน่วยงานเรา (Master)" },
-            ),
-            (
-                AuditMode::ExternalMajority,
-                4u16,
-                if compact { "เสียงข้างมาก" } else { "ที่อื่น (เสียงข้างมาก)" },
-            ),
-            (AuditMode::General, 2u16, "ทั่วไป"),
-        ];
-
-        let mut mode_row = Row::new().spacing(3).padding(3);
-        for (mode, portion, label) in modes {
-            let active = cur == mode;
-            let (bg, fg) = if active {
-                match mode {
-                    AuditMode::ExternalMajority => (p.accent, Color::WHITE),
-                    _ => (p.primary_bg, p.primary_fg),
-                }
-            } else {
-                (Color::TRANSPARENT, p.ink_secondary)
-            };
-            let btn = button(
-                text(label)
-                    .size(11.0)
-                    .color(fg)
-                    .wrapping(text::Wrapping::None)
-                    .align_x(alignment::Horizontal::Center),
-            )
-            .width(Length::FillPortion(portion))
-            .padding([6, 6])
-            .style(move |_, status| {
-                let b = if active {
-                    bg
-                } else if matches!(status, button::Status::Hovered) {
-                    Color::from_rgba(0.5, 0.5, 0.5, 0.08)
-                } else {
-                    Color::TRANSPARENT
-                };
-                button::Style {
-                    background: Some(Background::Color(b)),
-                    text_color: fg,
-                    border: Border {
-                        radius: 7.5.into(),
-                        ..Default::default()
-                    },
-                    shadow: if active {
-                        Shadow {
-                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
-                            offset: Vector::new(0.0, 1.0),
-                            blur_radius: 3.0,
-                        }
-                    } else {
-                        Shadow::default()
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(Msg::SelectAuditModeQuick(mode));
-            mode_row = mode_row.push(btn);
-        }
-
-        let track = container(mode_row)
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.seg_track)),
-                border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-
-        container(responsive_center(track.into(), self.window_width, 980.0))
+        let track = self.mode_selector(
+            self.profile.effective_audit_mode(), Msg::SelectAuditModeQuick, *p,
+        );
+        container(responsive_center(track, self.window_width, 980.0))
             .padding([0, 14])
             .width(Length::Fill)
             .into()
     }
 
-    fn view_seg_tabs(&self, p: &WinPalette) -> Element<'_, Msg> {
-        let p = *p;
-        let (c_cnt, s_cnt) = self
-            .analysis
-            .as_ref()
-            .map(|a| (a.consistency.issue_count, a.grouped_spelling_issues().len()))
-            .unwrap_or((0, 0));
-        let l4_cnt = self
-            .cross_report
-            .as_ref()
-            .map(|r| r.issue_count)
-            .unwrap_or(0);
-
-        let items = [
-            (0usize, format!("สอดคล้อง {c_cnt}")),
-            (1usize, format!("คำผิด {s_cnt}")),
-            (
-                2usize,
-                if l4_cnt > 0 {
-                    format!("ชุด L4 · {l4_cnt}")
-                } else {
-                    "ชุด L4".to_string()
-                },
-            ),
-            (3usize, "อิสระ".to_string()),
-        ];
-
-        let mut seg_row = Row::new().spacing(4).padding(3);
-        for (idx, lbl) in items {
-            let active = self.active_tab == idx;
-            let btn = button(
-                text(lbl)
-                    .size(11.5)
-                    .color(if active { p.ink_primary } else { p.ink_secondary })
-                    .wrapping(text::Wrapping::None)
-                    .align_x(alignment::Horizontal::Center),
-            )
-            .width(Length::Fill)
-            .padding([6, 4])
-            .style(move |_, status| button::Style {
-                background: if active {
-                    Some(Background::Color(p.card_bg))
-                } else if matches!(status, button::Status::Hovered) {
-                    Some(Background::Color(Color::from_rgba(0.5, 0.5, 0.5, 0.06)))
-                } else {
-                    None
-                },
-                text_color: if active { p.ink_primary } else { p.ink_secondary },
-                border: Border {
-                    color: if active { p.card_border } else { Color::TRANSPARENT },
-                    width: if active { 1.0 } else { 0.0 },
-                    radius: 8.0.into(),
-                },
-                shadow: if active {
-                    Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.07),
-                        offset: Vector::new(0.0, 1.0),
-                        blur_radius: 3.0,
-                    }
-                } else {
-                    Shadow::default()
-                },
-                ..Default::default()
-            })
-            .on_press(Msg::SelectMainTab(idx));
-            seg_row = seg_row.push(btn);
+    fn mode_selector(&self, cur: AuditMode, select: fn(AuditMode) -> Msg, p: WinPalette) -> Element<'_, Msg> {
+        let mut modes = Row::new().spacing(2).padding(3);
+        for (mode, portion) in [
+            (AuditMode::AgencyMaster, 39),
+            (AuditMode::ExternalMajority, 42),
+            (AuditMode::General, 19),
+        ] {
+            modes = modes.push(segment(
+                ui_design::mode_title(mode).to_owned(),
+                select(mode),
+                mode == cur,
+                portion,
+                false,
+                p,
+            ));
         }
-
-        let track = container(seg_row)
+        container(modes)
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.seg_track)),
-                border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
+                border: Border::default().rounded(9),
                 ..Default::default()
-            });
+            })
+            .into()
+    }
 
-        container(responsive_center(track.into(), self.window_width, 980.0))
+    fn view_seg_tabs(&self, p: &WinPalette) -> Element<'_, Msg> {
+        let (consistency, spelling) = self
+            .analysis
+            .as_ref()
+            .map(|a| (a.consistency.issue_count, a.grouped_spelling_issues().len()))
+            .unwrap_or_default();
+        let cross = self.cross_report.as_ref().map_or(0, |report| report.issue_count);
+        let titles = ui_design::tab_titles(consistency, spelling, cross);
+        let mut tabs = Row::new().spacing(2);
+        for (idx, (label, portion)) in titles.into_iter().zip([30, 23, 25, 22]).enumerate() {
+            tabs = tabs.push(segment(
+                label,
+                Msg::SelectMainTab(idx),
+                self.active_tab == idx,
+                portion,
+                true,
+                *p,
+            ));
+        }
+        container(responsive_center(tabs.into(), self.window_width, 980.0))
             .padding([0, 14])
             .width(Length::Fill)
             .into()
@@ -2867,10 +2832,10 @@ impl DocCheckerWin {
             if issues.is_empty() {
                 let title = match self.profile.effective_audit_mode() {
                     AuditMode::AgencyMaster => {
-                        "ผ่านครบ Master + 3 ชั้น (L1 สารบรรณ · L2 องค์ประกอบ · L3 คณิต/วันที่)"
+                        "ไม่พบข้อมูลขัดแย้งกับเกณฑ์หน่วยงาน"
                     }
                     AuditMode::ExternalMajority => {
-                        "ผ่านเกณฑ์เสียงข้างมาก + ระเบียบ สกร. ทั่วไป ไม่พบจุดผิดปกติ"
+                        "ไม่พบข้อมูลขัดแย้งในเอกสาร"
                     }
                     AuditMode::General => "ไม่พบความขัดแย้งของข้อมูลและตัวเลข",
                 };
@@ -2969,19 +2934,18 @@ impl DocCheckerWin {
                     .into()
             }
         } else {
-            let col = column![view_empty_card(
-                "พร้อมตรวจเอกสารทุกชนิด (L1–L4 + AI เสริม)",
-                "ลาก 1 ไฟล์มาวางเพื่อตรวจทันที · ลากหลายไฟล์หรือโฟลเดอร์เพื่อตรวจข้ามเอกสาร (L4)\nรองรับ Word · Excel · PowerPoint · PDF · CSV · คลิปบอร์ด · ข้อความอิสระ",
-                false,
-                &p,
-            )]
-            .spacing(10)
-            .padding(pad4(4.0, 14.0, 14.0, 14.0));
-            scrollable(responsive_center(col.into(), self.window_width, 820.0))
-                .height(Length::Fill)
-                .width(Length::Fill)
-                .into()
+            self.view_start(&p)
         }
+    }
+
+    fn view_start(&self, p: &WinPalette) -> Element<'_, Msg> {
+        let inset = 4.0 + ((self.window_height - 458.0) * 0.28).max(0.0);
+        let col = column![view_empty_card(EMPTY_TITLE, EMPTY_HINT, false, p)]
+            .padding(pad4(inset, 14.0, 14.0, 14.0));
+        scrollable(responsive_center(col.into(), self.window_width, 820.0))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
     }
 
     fn view_fix_summary_card(
@@ -3015,7 +2979,7 @@ impl DocCheckerWin {
 
         let mut hdr_row = row![
             column![
-                text("สรุปสิ่งที่ต้องแก้ไข").size(12.5).color(p.ink_primary),
+                text("สรุปสิ่งที่ต้องแก้ไข").font(THAI_BOLD).size(13.0).color(p.ink_primary),
                 text(win_safe(&summary.headline)).size(11.5).color(title_col),
             ]
             .spacing(2)
@@ -3102,7 +3066,7 @@ impl DocCheckerWin {
                         text(more_lbl)
                             .size(11.0)
                             .color(p.accent)
-                            .wrapping(text::Wrapping::None),
+                            .wrapping(iced_text::Wrapping::None),
                         win_icon(WinIconKind::ArrowUpRight, 12.0, p.accent),
                     ]
                     .spacing(4)
@@ -3138,7 +3102,7 @@ impl DocCheckerWin {
         };
 
         container(card)
-            .padding(12)
+            .padding(14)
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg_col)),
@@ -3465,15 +3429,15 @@ impl DocCheckerWin {
             let btn_lbl = if self.is_ai_running {
                 "กำลังตรวจด้วย AI..."
             } else {
-                "ตรวจลึกด้วย AI"
+                "ตรวจด้วย AI"
             };
             let ai_btn = button(
                 row![
-                    win_icon(WinIconKind::Sparkles, 12.5, Color::WHITE),
+                    win_icon(WinIconKind::Sparkles, 13.0, p.primary_fg),
                     text(btn_lbl)
                         .size(11.5)
-                        .color(Color::WHITE)
-                        .wrapping(text::Wrapping::None),
+                        .color(p.primary_fg)
+                        .wrapping(iced_text::Wrapping::None),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -3481,12 +3445,12 @@ impl DocCheckerWin {
             .padding([6, 11])
             .style(move |_, status| {
                 let bg = match status {
-                    button::Status::Hovered => blend_color(p.ai_ink, Color::BLACK, 0.12),
-                    _ => p.ai_ink,
+                    button::Status::Hovered => blend_color(p.primary_bg, p.primary_fg, 0.10),
+                    _ => p.primary_bg,
                 };
                 button::Style {
                     background: Some(Background::Color(bg)),
-                    text_color: Color::WHITE,
+                    text_color: p.primary_fg,
                     border: Border {
                         radius: 8.0.into(),
                         ..Default::default()
@@ -3494,11 +3458,10 @@ impl DocCheckerWin {
                     ..Default::default()
                 }
             })
-            .on_press(Msg::RunAiSingleDoc);
+            .on_press_maybe((!self.is_ai_running).then_some(Msg::RunAiSingleDoc));
 
             let top = row![
-                text(mode_hint).size(11.0).color(p.ai_ink),
-                horizontal_space(),
+                text(mode_hint).font(THAI_BOLD).size(11.5).color(p.ai_ink).width(Length::Fill),
                 ai_btn
             ]
             .align_y(Alignment::Center);
@@ -3522,16 +3485,8 @@ impl DocCheckerWin {
                 .into()
         } else {
             let bar = row![
-                text(mode_hint).size(11.0).color(p.ink_secondary),
-                horizontal_space(),
-                flat_btn(
-                    "เชื่อมต่อ AI API",
-                    11.0,
-                    p.ai_soft,
-                    p.ai_ink,
-                    Some(p.ai_border),
-                    Msg::OpenSettings(3)
-                )
+                text(mode_hint).font(THAI_BOLD).size(11.5).color(p.ink_secondary).width(Length::Fill),
+                text_link("ตั้งค่า AI", p.ai_ink, p, Msg::OpenSettings(3))
             ]
             .align_y(Alignment::Center);
 
@@ -3598,8 +3553,8 @@ impl DocCheckerWin {
             .align_y(Alignment::Center),
         );
 
-        card = card.push(text(win_safe(&issue.title)).size(13.5).color(p.ink_primary));
-        card = card.push(text(win_safe(&issue.message)).size(12.0).color(p.ink_secondary));
+        card = card.push(text(win_safe(&issue.title)).font(THAI_BOLD).size(14.0).color(p.ink_primary));
+        card = card.push(text(win_safe(&issue.message)).size(13.0).color(p.ink_secondary));
 
         let can_live_replace = matches!(
             doc_format,
@@ -3623,8 +3578,8 @@ impl DocCheckerWin {
                     fix_btns = fix_btns.push(flat_btn(
                         rep_label,
                         11.5,
-                        p.ok_ink,
-                        Color::WHITE,
+                        p.primary_bg,
+                        p.primary_fg,
                         None,
                         Msg::ReplaceInApp {
                             find: target.clone(),
@@ -3741,7 +3696,7 @@ impl DocCheckerWin {
 
         let is_dark = self.is_dark;
         container(card)
-            .padding(13)
+            .padding(14)
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.card_bg)),
@@ -3761,6 +3716,7 @@ impl DocCheckerWin {
         let mut col = Column::new().spacing(10).padding(pad4(4.0, 14.0, 14.0, 14.0));
 
         if let Some(report) = &self.analysis {
+            col = col.push(self.view_ai_bar(&p));
             let grouped = report.grouped_spelling_issues();
             if grouped.is_empty() {
                 col = col.push(view_empty_card(
@@ -3787,12 +3743,7 @@ impl DocCheckerWin {
                 }
             }
         } else {
-            col = col.push(view_empty_card(
-                "ยังไม่ได้เลือกเอกสาร",
-                "กด 'ตรวจแอปที่เปิด' หรือลากไฟล์มาวางเพื่อตรวจคำผิดภาษาไทย",
-                false,
-                &p,
-            ));
+            return self.view_start(&p);
         }
 
         scrollable(responsive_center(col.into(), self.window_width, 860.0))
@@ -3837,7 +3788,7 @@ impl DocCheckerWin {
         );
 
         let mut sugg_row = Row::new().spacing(6);
-        for sug in &issue.suggestions {
+        for (idx, sug) in issue.suggestions.iter().enumerate() {
             let msg = if can_replace {
                 Msg::ReplaceInApp {
                     find: issue.word.clone(),
@@ -3850,7 +3801,9 @@ impl DocCheckerWin {
             } else {
                 Msg::CopyText(sug.clone())
             };
-            let lbl = if can_replace {
+            let lbl = if idx == 0 {
+                if can_replace { "แก้คำนี้".to_string() } else { "คัดลอกคำแนะนำ".to_string() }
+            } else if can_replace {
                 format!("แก้เป็น \"{sug}\"")
             } else {
                 format!("คัดลอก \"{sug}\"")
@@ -3914,41 +3867,69 @@ impl DocCheckerWin {
             ));
         }
         footer_row = footer_row.push(horizontal_space());
-        footer_row = footer_row.push(flat_btn(
+        footer_row = footer_row.push(text_link(
             "+ พจนานุกรม",
-            11.0,
-            p.seg_track,
             p.ink_secondary,
-            None,
+            p,
             Msg::AddCustomWord(issue.word.clone()),
         ));
 
+        let mut correction = Row::new().spacing(9).align_y(Alignment::Center)
+            .push(text(&issue.word).font(THAI_BOLD).size(16).color(p.danger));
+        if let Some(first) = issue.suggestions.first() {
+            correction = correction.push(
+                row![
+                    text("→").size(16).color(p.ink_muted),
+                    text(first).font(THAI_BOLD).size(16).color(p.ok_ink),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(9),
+            );
+        }
+        let context = container(
+            container(text(&issue.context_snippet).size(13).color(p.ink_secondary))
+                .padding(pad4(0.0, 0.0, 0.0, 8.0))
+                .width(Length::Fill)
+                .style(move |_| container::Style::default().background(p.card_bg)),
+        )
+        .padding(pad4(0.0, 0.0, 0.0, 2.0))
+        .style(move |_| container::Style::default().background(p.border_strong));
         let mut card = column![
             row![
                 win_dot(7.0, dot_col),
-                text(kind_lbl).size(11.0).color(p.ink_secondary),
-                horizontal_space(),
-                text(loc).size(10.5).color(p.ink_muted),
+                text(kind_lbl).font(THAI_BOLD).size(11.5).color(p.ink_secondary),
+                text(loc).size(11).color(p.ink_muted)
+                    .align_x(Alignment::End).width(Length::Fill),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            text(&issue.word).size(15.0).color(p.danger),
-            text(win_safe(&issue.context_snippet)).size(11.5).color(p.ink_secondary),
-            sugg_row.wrap(),
+            correction.wrap(),
+            context,
         ]
-        .spacing(7);
+        .spacing(5);
+        if issue.kind == SpellErrorKind::AiSpelling && !issue.reason.trim().is_empty() {
+            card = card.push(text(&issue.reason).size(12).color(p.ai_ink));
+        }
+        if !issue.suggestions.is_empty() {
+            card = card.push(sugg_row.wrap());
+        }
         if supports_jump && group.all_occurrences.len() > 1 {
             card = card.push(loc_chips.wrap());
         }
+        card = card.push(
+            container(horizontal_space())
+                .height(1)
+                .style(move |_| container::Style::default().background(p.hairline)),
+        );
         card = card.push(footer_row);
 
         container(card)
-            .padding(13)
+            .padding([11, 14])
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.card_bg)),
                 border: Border {
-                    color: p.card_border,
+                    color: if issue.kind == SpellErrorKind::AiSpelling { p.ai_border } else { p.card_border },
                     width: 1.0,
                     radius: 12.0.into(),
                 },
@@ -4031,14 +4012,13 @@ impl DocCheckerWin {
                     "AI ข้ามไฟล์"
                 },
                 11.0,
-                p.ai_ink,
-                Color::WHITE,
+                p.primary_bg,
+                p.primary_fg,
                 None,
                 Msg::RunAiCrossDoc,
             ));
         }
         if !self.cross_entries.is_empty() {
-            file_row = file_row.push(horizontal_space());
             file_row = file_row.push(flat_btn(
                 "ล้างชุด",
                 11.0,
@@ -4050,14 +4030,15 @@ impl DocCheckerWin {
         }
 
         let mut hdr = column![
-            text("Layer 4: ตรวจข้ามเอกสารและลำดับเวลา (รองรับไฟล์ที่เปิดอยู่)")
-                .size(13.0)
+            text("ตรวจข้ามเอกสารและลำดับเวลา")
+                .font(THAI_BOLD)
+                .size(14.0)
                 .color(p.ink_primary),
             text("เทียบลำดับวันที่ (ขออนุมัติ ≤ PO ≤ ส่งของ ≤ ตรวจรับ ≤ เบิกจ่าย) วงเงิน รหัสงบ กลุ่มเป้าหมาย และชื่อโครงการข้ามหลายฉบับ")
                 .size(11.0)
                 .color(p.ink_secondary),
             live_row,
-            file_row,
+            file_row.wrap(),
         ]
         .spacing(8);
 
@@ -4116,7 +4097,7 @@ impl DocCheckerWin {
 
         col = col.push(
             container(hdr)
-                .padding(13)
+                .padding(14)
                 .width(Length::Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.card_bg)),
@@ -4132,9 +4113,9 @@ impl DocCheckerWin {
         if let Some(report) = &self.cross_report {
             if report.document_count >= 2 && report.issues.is_empty() {
                 col = col.push(view_empty_card(
-                    "เอกสารทั้งชุดสอดคล้องกันสมบูรณ์ (Layer 4)",
+                    "ไม่พบข้อมูลขัดแย้งในชุดเอกสาร",
                     &format!(
-                        "เทียบข้าม {} ฉบับแล้ว: ลำดับเวลา วงเงิน รหัสงบ และชื่อโครงการตรงกันทุกฉบับ",
+                        "เปรียบเทียบข้อมูลที่พบในเอกสาร {} ฉบับแล้ว",
                         report.document_count
                     ),
                     true,
@@ -4160,10 +4141,23 @@ impl DocCheckerWin {
     fn view_freetext_tab(&self, p: &WinPalette) -> Element<'_, Msg> {
         let p = *p;
         let card = column![
-            text("วางหรือพิมพ์ข้อความจากแอปใดก็ได้ (LINE, อีเมล, เว็บ, Google Docs) แล้วกดตรวจทันที")
-                .size(11.5)
+            text(TEXT_HINT)
+                .size(13.0)
                 .color(p.ink_secondary),
             text_editor(&self.free_text)
+                .font(THAI_FONT)
+                .size(15.0)
+                .line_height(1.55)
+                .wrapping(iced_text::Wrapping::WordOrGlyph)
+                .padding(10)
+                .style(move |_, status| text_editor::Style {
+                    background: Background::Color(p.card_bg),
+                    border: field_border(p, status == text_editor::Status::Focused),
+                    value: p.ink_primary,
+                    placeholder: p.ink_muted,
+                    selection: p.accent_soft,
+                    icon: p.ink_secondary,
+                })
                 .height(Length::Fill)
                 .on_action(Msg::FreeTextAction),
             row![
@@ -4200,7 +4194,7 @@ impl DocCheckerWin {
         .height(Length::Fill);
 
         let outer = container(card)
-            .padding(13)
+            .padding(14)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
@@ -4246,7 +4240,7 @@ impl DocCheckerWin {
                         } else {
                             p.ink_secondary
                         })
-                        .wrapping(text::Wrapping::None)
+                        .wrapping(iced_text::Wrapping::None)
                         .align_x(alignment::Horizontal::Center),
                 )
                 .width(Length::Fill)
@@ -4274,7 +4268,6 @@ impl DocCheckerWin {
                     } else {
                         Shadow::default()
                     },
-                    ..Default::default()
                 })
                 .on_press(Msg::SelectSettingsTab(i)),
             );
@@ -4290,7 +4283,7 @@ impl DocCheckerWin {
 
         let bottom = row![
             flat_btn(
-                "คัดลอกรายงาน",
+                if self.window_width < 420.0 { "คัดลอก" } else { "คัดลอกรายงาน" },
                 11.0,
                 p.card_bg,
                 p.ink_secondary,
@@ -4315,8 +4308,8 @@ impl DocCheckerWin {
                 Msg::CloseSettings
             ),
             flat_btn(
-                "บันทึกและตรวจใหม่",
-                11.5,
+                if self.window_width < 420.0 { "บันทึก" } else { "บันทึกและตรวจใหม่" },
+                12.0,
                 p.primary_bg,
                 p.primary_fg,
                 None,
@@ -4441,7 +4434,7 @@ impl DocCheckerWin {
                             text(badge_lbl)
                                 .size(11.5)
                                 .color(badge_fg)
-                                .wrapping(text::Wrapping::None),
+                                .wrapping(iced_text::Wrapping::None),
                         )
                         .padding([5, 10])
                         .style(move |_| container::Style {
@@ -4494,7 +4487,7 @@ impl DocCheckerWin {
             );
         } else {
             col = col.push(
-                text("สถานะ: ลงทะเบียนคีย์ลัดกับระบบ Windows สำเร็จ (กิน CPU 0.0% ตอนสแตนด์บาย)")
+                text("ลงทะเบียนคีย์ลัดกับ Windows แล้ว")
                     .size(11.0)
                     .color(p.ok_ink),
             );
@@ -4549,12 +4542,12 @@ impl DocCheckerWin {
     fn view_settings_org(&self, p: &WinPalette) -> Element<'_, Msg> {
         let p = *p;
         let mut col = column![
-            text("การทำงานเบื้องหลัง (Windows System Tray)").size(12.0).color(p.ink_primary),
+            text("การทำงานเบื้องหลัง").font(THAI_BOLD).size(13.0).color(p.ink_primary),
             flat_btn(
                 if self.startup_enabled {
-                    "เปิดพร้อม Windows อัตโนมัติ : เปิด (ON) · ซ่อนลงถาดเมื่อกด X"
+                    "เปิดพร้อม Windows อยู่"
                 } else {
-                    "เปิดพร้อม Windows อัตโนมัติ : ปิด (คลิกเพื่อเปิด) · ซ่อนลงถาดเมื่อกด X"
+                    "คลิกเพื่อเปิดพร้อม Windows"
                 },
                 11.0,
                 if self.startup_enabled { p.ok_soft } else { p.card_bg },
@@ -4562,133 +4555,44 @@ impl DocCheckerWin {
                 Some(if self.startup_enabled { p.ok_border } else { p.card_border }),
                 Msg::ToggleWindowsStartup
             ),
-            text("โหมดการตรวจเอกสาร").size(12.5).color(p.ink_primary),
-            row![
-                flat_btn(
-                    "หน่วยงานเรา (Master)",
-                    11.0,
-                    if self.s_audit_mode == AuditMode::AgencyMaster {
-                        p.primary_bg
-                    } else {
-                        p.card_bg
-                    },
-                    if self.s_audit_mode == AuditMode::AgencyMaster {
-                        p.primary_fg
-                    } else {
-                        p.ink_secondary
-                    },
-                    Some(p.card_border),
-                    Msg::SetSettingsAuditMode(AuditMode::AgencyMaster)
-                ),
-                flat_btn(
-                    "ที่อื่น (เสียงข้างมาก)",
-                    11.0,
-                    if self.s_audit_mode == AuditMode::ExternalMajority {
-                        p.accent
-                    } else {
-                        p.card_bg
-                    },
-                    if self.s_audit_mode == AuditMode::ExternalMajority {
-                        Color::WHITE
-                    } else {
-                        p.ink_secondary
-                    },
-                    Some(p.card_border),
-                    Msg::SetSettingsAuditMode(AuditMode::ExternalMajority)
-                ),
-                flat_btn(
-                    "ทั่วไป",
-                    11.0,
-                    if self.s_audit_mode == AuditMode::General {
-                        p.primary_bg
-                    } else {
-                        p.card_bg
-                    },
-                    if self.s_audit_mode == AuditMode::General {
-                        p.primary_fg
-                    } else {
-                        p.ink_secondary
-                    },
-                    Some(p.card_border),
-                    Msg::SetSettingsAuditMode(AuditMode::General)
-                ),
-            ]
-            .spacing(5),
+            text("กด × เพื่อซ่อนแอป คลิกไอคอนในถาดระบบเพื่อเปิดอีกครั้ง")
+                .size(11.5).color(p.ink_secondary),
+            text("โหมดการตรวจเอกสาร").font(THAI_BOLD).size(13.0).color(p.ink_primary),
+            self.mode_selector(self.s_audit_mode, Msg::SetSettingsAuditMode, p),
             text("ชื่อหน่วยงานที่ถูกต้อง").size(11.5).color(p.ink_secondary),
-            text_input("เช่น ศูนย์ส่งเสริมการเรียนรู้ระดับอำเภอเสนา", &self.s_org)
-                .id(text_input::Id::new("s_org"))
-                .on_input(Msg::SetOrgName)
-                .on_paste(|v| Msg::NativeInputPasted("s_org", v))
-                .size(12.5),
+            field("s_org", "เช่น ศูนย์ส่งเสริมการเรียนรู้ระดับอำเภอเสนา", &self.s_org, Msg::SetOrgName, false),
             text("รหัส ศธ ประจำหน่วยงาน").size(11.5).color(p.ink_secondary),
-            text_input("เช่น ศธ 07063.15/", &self.s_agency_code)
-                .id(text_input::Id::new("s_agency_code"))
-                .on_input(Msg::SetAgencyCode)
-                .on_paste(|v| Msg::NativeInputPasted("s_agency_code", v))
-                .size(12.5),
+            field("s_agency_code", "เช่น ศธ 07063.15/", &self.s_agency_code, Msg::SetAgencyCode, false),
             text("ชื่อหน่วยงานเดิมที่เลิกใช้แล้ว (คั่นด้วย ,)").size(11.5).color(p.ink_secondary),
-            text_input("เช่น กศน.อำเภอเสนา", &self.s_deprecated)
-                .id(text_input::Id::new("s_deprecated"))
-                .on_input(Msg::SetDeprecatedOrgs)
-                .on_paste(|v| Msg::NativeInputPasted("s_deprecated", v))
-                .size(12.5),
+            field("s_deprecated", "เช่น กศน.อำเภอเสนา", &self.s_deprecated, Msg::SetDeprecatedOrgs, false),
             text("ที่อยู่ / ช่องทางติดต่อ").size(11.5).color(p.ink_secondary),
-            text_input("ที่อยู่หน่วยงาน...", &self.s_address)
-                .id(text_input::Id::new("s_address"))
-                .on_input(Msg::SetAgencyAddress)
-                .on_paste(|v| Msg::NativeInputPasted("s_address", v))
-                .size(12.5),
+            field("s_address", "ที่อยู่หน่วยงาน...", &self.s_address, Msg::SetAgencyAddress, false),
             row![
                 column![
                     text("ปีงบประมาณ").size(11.0).color(p.ink_secondary),
-                    text_input("2569", &self.s_fiscal)
-                        .id(text_input::Id::new("s_fiscal"))
-                        .on_input(Msg::SetFiscalYear)
-                        .on_paste(|v| Msg::NativeInputPasted("s_fiscal", v))
-                        .size(12.0),
+                    field("s_fiscal", "2569", &self.s_fiscal, Msg::SetFiscalYear, false),
                 ]
                 .spacing(3)
                 .width(Length::Fill),
                 column![
                     text("ปีการศึกษา").size(11.0).color(p.ink_secondary),
-                    text_input("2569", &self.s_academic)
-                        .id(text_input::Id::new("s_academic"))
-                        .on_input(Msg::SetAcademicYear)
-                        .on_paste(|v| Msg::NativeInputPasted("s_academic", v))
-                        .size(12.0),
+                    field("s_academic", "2569", &self.s_academic, Msg::SetAcademicYear, false),
                 ]
                 .spacing(3)
                 .width(Length::Fill),
                 column![
                     text("ภาคเรียน").size(11.0).color(p.ink_secondary),
-                    text_input("1/2569", &self.s_semester)
-                        .id(text_input::Id::new("s_semester"))
-                        .on_input(Msg::SetSemester)
-                        .on_paste(|v| Msg::NativeInputPasted("s_semester", v))
-                        .size(12.0),
+                    field("s_semester", "1/2569", &self.s_semester, Msg::SetSemester, false),
                 ]
                 .spacing(3)
                 .width(Length::Fill),
             ]
             .spacing(6),
             text("หัวข้อ Master แบบอิสระ (เพิ่มเองได้ไม่จำกัด)").size(12.5).color(p.ink_primary),
-            text_input("ชื่อหัวข้อ (เช่น รหัสงบประมาณ)", &self.s_rule_topic)
-                .id(text_input::Id::new("s_rule_topic"))
-                .on_input(Msg::SetRuleTopic)
-                .on_paste(|v| Msg::NativeInputPasted("s_rule_topic", v))
-                .size(12.0),
-            text_input("ค่าที่ถูกต้อง", &self.s_rule_expected)
-                .id(text_input::Id::new("s_rule_expected"))
-                .on_input(Msg::SetRuleExpected)
-                .on_paste(|v| Msg::NativeInputPasted("s_rule_expected", v))
-                .size(12.0),
+            field("s_rule_topic", "ชื่อหัวข้อ (เช่น รหัสงบประมาณ)", &self.s_rule_topic, Msg::SetRuleTopic, false),
+            field("s_rule_expected", "ค่าที่ถูกต้อง", &self.s_rule_expected, Msg::SetRuleExpected, false),
             row![
-                text_input("คำเก่าที่มักผิด (คั่นด้วย ,)", &self.s_rule_forbidden)
-                    .id(text_input::Id::new("s_rule_forbidden"))
-                    .on_input(Msg::SetRuleForbidden)
-                    .on_paste(|v| Msg::NativeInputPasted("s_rule_forbidden", v))
-                    .size(12.0)
-                    .width(Length::Fill),
+                field("s_rule_forbidden", "คำเก่าที่มักผิด (คั่นด้วย ,)", &self.s_rule_forbidden, Msg::SetRuleForbidden, false),
                 flat_btn("+ เพิ่มหัวข้อ", 11.5, p.primary_bg, p.primary_fg, None, Msg::AddCustomRule),
             ]
             .spacing(6)
@@ -4730,31 +4634,14 @@ impl DocCheckerWin {
             text("ผู้บริหาร / ผู้มีอำนาจลงนาม (ชื่อ | ตำแหน่ง คั่นด้วย ;)")
                 .size(11.5)
                 .color(p.ink_secondary),
-            text_input("เช่น นางมุจรินทร์ ชมวิชา | ครู รักษาการในตำแหน่งผู้อำนวยการ...", &self.s_executives)
-                .id(text_input::Id::new("s_executives"))
-                .on_input(Msg::SetExecutives)
-                .on_paste(|v| Msg::NativeInputPasted("s_executives", v))
-                .size(12.0),
+            field("s_executives", "เช่น นางมุจรินทร์ ชมวิชา | ครู รักษาการในตำแหน่งผู้อำนวยการ...", &self.s_executives, Msg::SetExecutives, false),
             text("เพิ่มหัวหน้างาน ครู และบุคลากร (เพิ่มได้ไม่จำกัด)")
                 .size(12.5)
                 .color(p.ink_primary),
-            text_input("บทบาท เช่น หัวหน้างาน / การเงิน / พัสดุ", &self.s_staff_role)
-                .id(text_input::Id::new("s_staff_role"))
-                .on_input(Msg::SetStaffRole)
-                .on_paste(|v| Msg::NativeInputPasted("s_staff_role", v))
-                .size(12.0),
-            text_input("ชื่อ-นามสกุลเต็ม เช่น นายวุฒิพล กำมา", &self.s_staff_name)
-                .id(text_input::Id::new("s_staff_name"))
-                .on_input(Msg::SetStaffName)
-                .on_paste(|v| Msg::NativeInputPasted("s_staff_name", v))
-                .size(12.0),
+            field("s_staff_role", "บทบาท เช่น หัวหน้างาน / การเงิน / พัสดุ", &self.s_staff_role, Msg::SetStaffRole, false),
+            field("s_staff_name", "ชื่อ-นามสกุลเต็ม เช่น นายวุฒิพล กำมา", &self.s_staff_name, Msg::SetStaffName, false),
             row![
-                text_input("ตำแหน่ง / กลุ่มงาน", &self.s_staff_pos)
-                    .id(text_input::Id::new("s_staff_pos"))
-                    .on_input(Msg::SetStaffPos)
-                    .on_paste(|v| Msg::NativeInputPasted("s_staff_pos", v))
-                    .size(12.0)
-                    .width(Length::Fill),
+                field("s_staff_pos", "ตำแหน่ง / กลุ่มงาน", &self.s_staff_pos, Msg::SetStaffPos, false),
                 flat_btn("+ เพิ่มบุคลากร", 11.5, p.primary_bg, p.primary_fg, None, Msg::AddStaffMember),
             ]
             .spacing(6)
@@ -4816,12 +4703,7 @@ impl DocCheckerWin {
                 .color(p.ink_secondary),
             text("พจนานุกรมคำศัพท์เฉพาะหน่วยงาน").size(12.5).color(p.ink_primary),
             row![
-                text_input("พิมพ์คำศัพท์เฉพาะหน่วยงาน...", &self.s_new_word)
-                    .id(text_input::Id::new("s_new_word"))
-                    .on_input(Msg::SetNewWord)
-                    .on_paste(|v| Msg::NativeInputPasted("s_new_word", v))
-                    .size(12.0)
-                    .width(Length::Fill),
+                field("s_new_word", "พิมพ์คำศัพท์เฉพาะหน่วยงาน...", &self.s_new_word, Msg::SetNewWord, false),
                 flat_btn("+ เพิ่มคำ", 11.5, p.primary_bg, p.primary_fg, None, Msg::AddNewWordFromSettings),
             ]
             .spacing(6),
@@ -4843,18 +4725,19 @@ impl DocCheckerWin {
         let mut prow = Row::new().spacing(5);
         for (prov, lbl) in provs {
             let act = self.s_ai_provider == prov;
+            let portion = if prov == AiProvider::CustomOpenAiCompatible { 34 } else { 22 };
             prow = prow.push(
                 button(
                     text(lbl)
                         .size(11.0)
-                        .color(if act { Color::WHITE } else { p.ink_secondary })
+                        .color(if act { p.primary_fg } else { p.ink_secondary })
                         .align_x(alignment::Horizontal::Center),
                 )
-                .width(Length::Fill)
-                .padding([6, 4])
+                .width(Length::FillPortion(portion))
+                .padding([6, 2])
                 .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if act { p.ai_ink } else { p.card_bg })),
-                    text_color: if act { Color::WHITE } else { p.ink_secondary },
+                    background: Some(Background::Color(if act { p.primary_bg } else { p.card_bg })),
+                    text_color: if act { p.primary_fg } else { p.ink_secondary },
                     border: Border {
                         color: if act { p.ai_ink } else { p.card_border },
                         width: 1.0,
@@ -4866,32 +4749,49 @@ impl DocCheckerWin {
             );
         }
 
+        let mut model_choices = Row::new().spacing(5);
+        let default_model = self.s_ai_provider.default_model();
+        let mut models = vec![default_model];
+        if self.s_ai_provider == AiProvider::Gemini {
+            for name in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-helium"] {
+                if name != default_model {
+                    models.push(name);
+                }
+            }
+        }
+        for model in models {
+            let active = self.s_ai_model == model;
+            model_choices = model_choices.push(flat_btn(
+                model, 11.0,
+                if active { p.ai_soft } else { p.card_bg },
+                if active { p.ai_ink } else { p.ink_secondary },
+                Some(if active { p.ai_border } else { p.card_border }),
+                Msg::SetAiModel(model.to_owned()),
+            ));
+        }
+        let model_choices = model_choices.wrap();
+
         column![
-            text("AI API ช่วยตรวจเสริม (ถ้าไม่ใส่ Key จะใช้ระบบออฟไลน์ Pure Rust ปกติ)")
+            text("ตรวจออฟไลน์ได้ทันที เมื่อใช้ AI ข้อความจะถูกส่งไปยังผู้ให้บริการที่เลือก")
                 .size(11.5)
                 .color(p.ink_secondary),
             flat_btn(
                 if self.s_ai_enabled {
-                    "เปิดใช้งาน AI ช่วยตรวจเสริม : เปิด (ON)"
+                    "เปิดใช้ AI อยู่"
                 } else {
-                    "เปิดใช้งาน AI ช่วยตรวจเสริม : ปิด (ออฟไลน์ Pure Rust)"
+                    "ออฟไลน์ · คลิกเพื่อเปิดใช้ AI"
                 },
                 12.0,
-                if self.s_ai_enabled { p.ai_ink } else { p.card_bg },
-                if self.s_ai_enabled { Color::WHITE } else { p.ink_primary },
+                if self.s_ai_enabled { p.primary_bg } else { p.card_bg },
+                if self.s_ai_enabled { p.primary_fg } else { p.ink_primary },
                 Some(p.card_border),
                 Msg::ToggleAiEnabled
             ),
             prow,
-            text("API Key (รองรับ Ctrl+V คีย์บอร์ดไทย-อังกฤษ หรือกดปุ่ม 'วาง Key' ด้านล่าง)")
+            text("API Key (เว้นว่างได้เมื่อใช้ Ollama ในเครื่อง)")
                 .size(11.0)
                 .color(p.ink_secondary),
-            text_input("วาง API Key เช่น AIza... หรือ sk-...", &self.s_ai_key)
-                .id(text_input::Id::new("s_ai_key"))
-                .secure(!self.s_ai_show_key)
-                .on_input(Msg::SetAiKey)
-                .on_paste(|v| Msg::NativeInputPasted("s_ai_key", v))
-                .size(12.0),
+            field("s_ai_key", "วาง API Key เช่น AIza... หรือ sk-...", &self.s_ai_key, Msg::SetAiKey, !self.s_ai_show_key),
             row![
                 flat_btn(
                     "วาง Key",
@@ -4923,50 +4823,14 @@ impl DocCheckerWin {
                 ),
             ]
             .spacing(6),
-            text("ชื่อโมเดล (กดเลือกได้ทันที หรือพิมพ์เอง)").size(11.0).color(p.ink_secondary),
-            text_input("gemini-3.5-flash-lite", &self.s_ai_model)
-                .id(text_input::Id::new("s_ai_model"))
-                .on_input(Msg::SetAiModel)
-                .on_paste(|v| Msg::NativeInputPasted("s_ai_model", v))
-                .size(12.0),
-            row![
-                flat_btn(
-                    "gemini-3.5-flash-lite (ฟรี)",
-                    10.5,
-                    p.ai_soft,
-                    p.ai_ink,
-                    Some(p.ai_border),
-                    Msg::SetAiModel("gemini-3.5-flash-lite".to_string())
-                ),
-                flat_btn(
-                    "gemini-3.1-flash-lite (เร็ว)",
-                    10.5,
-                    p.card_bg,
-                    p.ink_secondary,
-                    Some(p.card_border),
-                    Msg::SetAiModel("gemini-3.1-flash-lite".to_string())
-                ),
-                flat_btn(
-                    "gemini-helium",
-                    10.5,
-                    p.card_bg,
-                    p.ink_secondary,
-                    Some(p.card_border),
-                    Msg::SetAiModel("gemini-helium".to_string())
-                ),
-            ]
-            .spacing(5)
-            .wrap(),
+            text("ชื่อโมเดล").size(11.5).color(p.ink_secondary),
+            field("s_ai_model", self.s_ai_provider.default_model(), &self.s_ai_model, Msg::SetAiModel, false),
+            model_choices,
             text("Endpoint URL (รองรับ Typhoon / Ollama / OpenRouter)")
                 .size(11.0)
                 .color(p.ink_secondary),
             row![
-                text_input("https://generativelanguage.googleapis.com/v1/interactions", &self.s_ai_endpoint)
-                    .id(text_input::Id::new("s_ai_endpoint"))
-                    .on_input(Msg::SetAiEndpoint)
-                    .on_paste(|v| Msg::NativeInputPasted("s_ai_endpoint", v))
-                    .size(11.5)
-                    .width(Length::Fill),
+                field("s_ai_endpoint", self.s_ai_provider.default_endpoint(), &self.s_ai_endpoint, Msg::SetAiEndpoint, false),
                 flat_btn(
                     "วาง URL",
                     11.0,
@@ -4979,16 +4843,12 @@ impl DocCheckerWin {
             .spacing(6)
             .align_y(Alignment::Center),
             text("คำสั่งเพิ่มเติมให้ AI (ไม่บังคับ)").size(11.0).color(p.ink_secondary),
-            text_input("เช่น เน้นสำนวนหนังสือราชการและความชัดเจนของโครงการ", &self.s_ai_extra)
-                .id(text_input::Id::new("s_ai_extra"))
-                .on_input(Msg::SetAiExtra)
-                .on_paste(|v| Msg::NativeInputPasted("s_ai_extra", v))
-                .size(12.0),
+            field("s_ai_extra", "เช่น เน้นสำนวนหนังสือราชการและความชัดเจนของโครงการ", &self.s_ai_extra, Msg::SetAiExtra, false),
             flat_btn(
                 if self.s_ai_auto {
-                    "ตรวจด้วย AI อัตโนมัติหลังตรวจปกติ : เปิด (ON)"
+                    "ตรวจด้วย AI อัตโนมัติหลังตรวจออฟไลน์"
                 } else {
-                    "ตรวจด้วย AI เฉพาะเมื่อกดปุ่มเอง (แนะนำ ประหยัดโควตา)"
+                    "ตรวจด้วย AI เฉพาะเมื่อกดปุ่ม"
                 },
                 11.5,
                 if self.s_ai_auto { p.ai_soft } else { p.card_bg },
@@ -5016,7 +4876,7 @@ impl DocCheckerWin {
             ]
             .spacing(6),
             text(win_safe(&self.s_ai_test_status)).size(11.5).color(p.ink_primary),
-            text("ความปลอดภัย: บันทึก Key เฉพาะใน %APPDATA%\\DocCheckerTH · Gemini ใช้ store: false ไม่เก็บเอกสาร · คณิตศาสตร์ Layer 3 คำนวณด้วย Pure Rust เสมอ")
+            text("บันทึก API Key ใน %APPDATA%\\DocCheckerTH บนเครื่องนี้")
                 .size(10.5)
                 .color(p.ink_muted),
         ]
@@ -5026,68 +4886,18 @@ impl DocCheckerWin {
     }
 
     fn view_toast_banner<'a>(&self, msg: &'a str, tone: ToastTone, p: &WinPalette) -> Element<'a, Msg> {
-        let (bg, border, ink, icon) = match (tone, self.is_dark) {
-            (ToastTone::Warning, false) => (
-                Color::from_rgb(1.0, 0.975, 0.88),
-                Color::from_rgb(0.88, 0.54, 0.04),
-                Color::from_rgb(0.36, 0.19, 0.01),
-                "!",
-            ),
-            (ToastTone::Warning, true) => (
-                Color::from_rgb(0.22, 0.16, 0.05),
-                Color::from_rgb(0.95, 0.68, 0.15),
-                Color::from_rgb(1.0, 0.95, 0.82),
-                "!",
-            ),
-            (ToastTone::Error, false) => (
-                Color::from_rgb(1.0, 0.935, 0.94),
-                Color::from_rgb(0.85, 0.20, 0.24),
-                Color::from_rgb(0.45, 0.06, 0.09),
-                "×",
-            ),
-            (ToastTone::Error, true) => (
-                Color::from_rgb(0.24, 0.08, 0.10),
-                Color::from_rgb(0.96, 0.36, 0.38),
-                Color::from_rgb(1.0, 0.90, 0.91),
-                "×",
-            ),
-            (ToastTone::Success, false) => (
-                Color::from_rgb(0.91, 0.99, 0.95),
-                Color::from_rgb(0.08, 0.64, 0.44),
-                Color::from_rgb(0.02, 0.28, 0.19),
-                "OK",
-            ),
-            (ToastTone::Success, true) => (
-                Color::from_rgb(0.06, 0.20, 0.15),
-                Color::from_rgb(0.22, 0.82, 0.60),
-                Color::from_rgb(0.88, 1.0, 0.95),
-                "OK",
-            ),
-            (ToastTone::Ai, false) => (p.ai_soft, p.ai_ink, p.ai_ink, "AI"),
-            (ToastTone::Ai, true) => (
-                Color::from_rgb(0.14, 0.12, 0.28),
-                Color::from_rgb(0.60, 0.55, 1.0),
-                Color::from_rgb(0.94, 0.93, 1.0),
-                "AI",
-            ),
-            (ToastTone::Info, false) => (
-                Color::from_rgb(0.93, 0.965, 1.0),
-                Color::from_rgb(0.18, 0.45, 0.92),
-                Color::from_rgb(0.08, 0.20, 0.44),
-                "i",
-            ),
-            (ToastTone::Info, true) => (
-                Color::from_rgb(0.08, 0.15, 0.26),
-                Color::from_rgb(0.38, 0.66, 1.0),
-                Color::from_rgb(0.90, 0.95, 1.0),
-                "i",
-            ),
+        let (bg, border, ink, icon) = match tone {
+            ToastTone::Warning => (p.warn_soft, p.warning, p.warning, "!"),
+            ToastTone::Error => (p.danger_soft, p.danger, p.danger, "×"),
+            ToastTone::Success => (p.ok_soft, p.ok_ink, p.ok_ink, "OK"),
+            ToastTone::Ai => (p.ai_soft, p.ai_ink, p.ai_ink, "AI"),
+            ToastTone::Info => (p.accent_soft, p.accent, p.accent, "i"),
         };
 
         let icon_badge = container(
             text(icon)
                 .size(10.5)
-                .color(Color::WHITE)
+                .color(p.card_bg)
                 .align_x(alignment::Horizontal::Center),
         )
         .width(Length::Fixed(22.0))
@@ -5105,7 +4915,11 @@ impl DocCheckerWin {
 
         let bar = row![
             icon_badge,
-            text(win_safe(msg)).size(12.0).color(ink).width(Length::Fill),
+            container(
+                scrollable(text(win_safe(msg)).size(12.0).color(ink).width(Length::Fill)),
+            )
+            .width(Length::Fill)
+            .max_height(82),
             button(text("×").size(14).color(ink))
                 .padding([2, 6])
                 .style(|_, _| button::Style {
@@ -5156,32 +4970,41 @@ impl DocCheckerWin {
             )
         } else {
             (
-                "ลากไฟล์หรือโฟลเดอร์มาวางที่นี่".to_string(),
-                format!("v5.8 · เรียกแอป: {hk_hint}"),
-                p.ink_muted,
+                if self.ai_config.is_ready() {
+                    "พร้อมตรวจออฟไลน์และ AI".to_string()
+                } else {
+                    "พร้อมตรวจออฟไลน์".to_string()
+                },
+                format!("v{} · {hk_hint}", env!("CARGO_PKG_VERSION")),
+                Color::from_rgb(0.02, 0.62, 0.44),
             )
         };
 
         let bar = row![
             win_dot(7.0, dot_col),
-            text(fname)
-                .size(11.0)
-                .color(p.ink_primary)
-                .wrapping(text::Wrapping::None),
-            horizontal_space(),
+            container(
+                text(fname)
+                    .font(THAI_BOLD)
+                    .size(11.5)
+                    .color(p.ink_primary)
+                    .wrapping(iced_text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .height(18)
+            .clip(true),
             text(meta)
                 .size(10.5)
                 .color(p.ink_muted)
-                .wrapping(text::Wrapping::None),
+                .wrapping(iced_text::Wrapping::None),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
 
         container(responsive_center(bar.into(), self.window_width, 980.0))
-            .padding([8, 14])
+            .padding([9, 14])
             .width(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(Background::Color(p.header_bg)),
+                background: Some(Background::Color(p.footer_bg)),
                 border: Border {
                     color: p.hairline,
                     width: 1.0,
@@ -5362,8 +5185,7 @@ fn win_safe(s: &str) -> String {
         .replace('↗', ">")
         .replace("✨ ", "AI ")
         .replace('✨', "AI")
-        .replace('•', "-")
-        .replace('●', "-")
+        .replace(['•', '●'], "-")
         .replace('✓', "OK")
         .replace('⚠', "!")
         .replace('✕', "×")
@@ -5378,41 +5200,70 @@ fn view_empty_card<'a>(
     p: &WinPalette,
 ) -> Element<'a, Msg> {
     let p = *p;
-    let badge_bg = if is_clean { p.ok_ink } else { p.accent_soft };
+    let badge_bg = if is_clean { p.ok_soft } else { p.accent_soft };
     let badge_inner: Element<'a, Msg> = if is_clean {
-        win_icon(WinIconKind::Check, 18.0, Color::WHITE)
+        win_icon(WinIconKind::Check, 22.0, p.ok_ink)
     } else {
-        win_icon(WinIconKind::Sparkles, 18.0, p.accent)
+        win_icon(WinIconKind::Document, 34.0, p.accent)
     };
     let badge = container(badge_inner)
-        .width(Length::Fixed(38.0))
-        .height(Length::Fixed(38.0))
+        .width(Length::Fixed(if is_clean { 40.0 } else { 54.0 }))
+        .height(Length::Fixed(if is_clean { 40.0 } else { 54.0 }))
         .align_x(alignment::Horizontal::Center)
         .align_y(alignment::Vertical::Center)
         .style(move |_| container::Style {
             background: Some(Background::Color(badge_bg)),
             border: Border {
-                radius: 19.0.into(),
+                radius: 14.0.into(),
                 ..Default::default()
             },
             ..Default::default()
         });
-    container(
-        column![
-            badge,
-            text(win_safe(title))
-                .size(13.5)
-                .color(p.ink_primary)
-                .align_x(alignment::Horizontal::Center),
-            text(win_safe(subtitle))
-                .size(11.5)
-                .color(p.ink_secondary)
-                .align_x(alignment::Horizontal::Center),
-        ]
-        .spacing(8)
-        .align_x(Alignment::Center)
-        .width(Length::Fill),
-    )
+    let mut content = column![
+        badge,
+        text(win_safe(title))
+            .font(THAI_BOLD)
+            .size(if is_clean { 14.0 } else { 17.0 })
+            .color(p.ink_primary)
+            .align_x(Alignment::Center),
+        text(win_safe(subtitle))
+            .size(13.0)
+            .color(p.ink_secondary)
+            .align_x(Alignment::Center),
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center)
+    .width(Length::Fill);
+    if !is_clean && title == EMPTY_TITLE {
+        content = content.push(
+            button(
+                container(
+                    row![
+                        win_icon(WinIconKind::TextLines, 15.0, p.accent),
+                        text("ตรวจข้อความ").font(THAI_BOLD).size(13).color(p.accent),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .center(Length::Fill),
+            )
+            .width(148)
+            .height(34)
+            .padding(0)
+            .style(move |_, state| button::Style {
+                background: Some(Background::Color(match state {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        blend_color(p.accent_soft, p.accent, 0.09)
+                    }
+                    _ => p.accent_soft,
+                })),
+                border: Border::default().rounded(9),
+                ..Default::default()
+            })
+            .on_press(Msg::SelectMainTab(3)),
+        );
+    }
+    container(content)
     .padding([24, 18])
     .width(Length::Fill)
     .style(move |_| container::Style {
@@ -5432,6 +5283,60 @@ fn view_empty_card<'a>(
     .into()
 }
 
+fn segment<'a>(
+    label: String,
+    message: Msg,
+    active: bool,
+    portion: u16,
+    is_tab: bool,
+    p: WinPalette,
+) -> Element<'a, Msg> {
+    let fg = if active { p.accent } else { p.ink_secondary };
+    button(
+        text(label)
+            .font(if active { THAI_BOLD } else { THAI_FONT })
+            .size(if is_tab { 12.5 } else { 12.0 })
+            .color(fg)
+            .wrapping(iced_text::Wrapping::None)
+            .center()
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::FillPortion(portion))
+    .height(if is_tab { 32 } else { 26 })
+    .style(move |_, status| {
+        let bg = if active {
+            if is_tab { p.accent_soft } else { p.card_bg }
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            blend_color(p.seg_track, p.accent, 0.08)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border::default().rounded(7),
+            ..Default::default()
+        }
+    })
+    .on_press(message)
+    .into()
+}
+
+fn text_link<'a>(label: &'a str, color: Color, p: WinPalette, message: Msg) -> Element<'a, Msg> {
+    button(text(label).font(THAI_BOLD).size(11.5).color(color))
+        .padding([2, 6])
+        .style(move |_, status| button::Style {
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(p.accent_soft)),
+            border: Border::default().rounded(6),
+            ..Default::default()
+        })
+        .on_press(message)
+        .into()
+}
+
 fn flat_btn<'a>(
     label: &str,
     size: f32,
@@ -5444,7 +5349,7 @@ fn flat_btn<'a>(
         text(label.to_string())
             .size(size)
             .color(fg)
-            .wrapping(text::Wrapping::None),
+            .align_x(Alignment::Center),
     )
     .padding([6, 10])
     .style(move |_, status| {
@@ -5533,7 +5438,7 @@ fn jump_btn<'a>(label: Option<&str>, msg: Msg, p: WinPalette) -> Element<'a, Msg
             text(lbl.to_string())
                 .size(11.0)
                 .color(p.accent)
-                .wrapping(text::Wrapping::None),
+                .wrapping(iced_text::Wrapping::None),
             win_icon(WinIconKind::ArrowUpRight, 11.5, p.accent),
         ]
         .spacing(4)
@@ -5701,87 +5606,5 @@ fn section_key(sec: SectionType) -> &'static str {
         SectionType::Body => "body",
         SectionType::Table => "table",
         SectionType::Footer => "footer",
-    }
-}
-
-#[derive(Clone, Copy)]
-struct WinPalette {
-    window_bg: Color,
-    header_bg: Color,
-    seg_track: Color,
-    card_bg: Color,
-    card_border: Color,
-    hairline: Color,
-    primary_bg: Color,
-    primary_fg: Color,
-    ink_primary: Color,
-    ink_secondary: Color,
-    ink_muted: Color,
-    accent: Color,
-    accent_soft: Color,
-    danger: Color,
-    danger_soft: Color,
-    warning: Color,
-    ok_soft: Color,
-    ok_border: Color,
-    ok_ink: Color,
-    ai_ink: Color,
-    ai_soft: Color,
-    ai_border: Color,
-}
-
-impl WinPalette {
-    fn for_mode(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                window_bg: Color::from_rgb(0.095, 0.10, 0.115),
-                header_bg: Color::from_rgb(0.118, 0.123, 0.14),
-                seg_track: Color::from_rgb(0.15, 0.155, 0.175),
-                card_bg: Color::from_rgb(0.14, 0.146, 0.165),
-                card_border: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                hairline: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                primary_bg: Color::from_rgb(0.95, 0.96, 0.98),
-                primary_fg: Color::from_rgb(0.08, 0.09, 0.12),
-                ink_primary: Color::from_rgb(0.95, 0.96, 0.98),
-                ink_secondary: Color::from_rgb(0.68, 0.71, 0.76),
-                ink_muted: Color::from_rgb(0.52, 0.56, 0.62),
-                accent: Color::from_rgb(0.38, 0.65, 1.0),
-                accent_soft: Color::from_rgba(0.23, 0.51, 0.96, 0.18),
-                danger: Color::from_rgb(0.97, 0.44, 0.44),
-                danger_soft: Color::from_rgba(0.94, 0.27, 0.27, 0.16),
-                warning: Color::from_rgb(0.98, 0.75, 0.15),
-                ok_soft: Color::from_rgba(0.06, 0.72, 0.50, 0.16),
-                ok_border: Color::from_rgba(0.06, 0.72, 0.50, 0.34),
-                ok_ink: Color::from_rgb(0.43, 0.90, 0.72),
-                ai_ink: Color::from_rgb(0.62, 0.58, 1.0),
-                ai_soft: Color::from_rgba(0.45, 0.38, 0.96, 0.18),
-                ai_border: Color::from_rgba(0.56, 0.50, 0.98, 0.40),
-            }
-        } else {
-            Self {
-                window_bg: Color::from_rgb(0.98, 0.98, 0.985),
-                header_bg: Color::WHITE,
-                seg_track: Color::from_rgb(0.93, 0.935, 0.945),
-                card_bg: Color::WHITE,
-                card_border: Color::from_rgb(0.90, 0.91, 0.928),
-                hairline: Color::from_rgb(0.93, 0.938, 0.952),
-                primary_bg: Color::from_rgb(0.08, 0.10, 0.15),
-                primary_fg: Color::WHITE,
-                ink_primary: Color::from_rgb(0.07, 0.09, 0.14),
-                ink_secondary: Color::from_rgb(0.32, 0.36, 0.42),
-                ink_muted: Color::from_rgb(0.54, 0.58, 0.64),
-                accent: Color::from_rgb(0.145, 0.388, 0.922),
-                accent_soft: Color::from_rgba(0.145, 0.388, 0.922, 0.11),
-                danger: Color::from_rgb(0.75, 0.13, 0.16),
-                danger_soft: Color::from_rgba(0.95, 0.18, 0.22, 0.11),
-                warning: Color::from_rgb(0.78, 0.44, 0.02),
-                ok_soft: Color::from_rgb(0.925, 0.988, 0.957),
-                ok_border: Color::from_rgb(0.68, 0.92, 0.81),
-                ok_ink: Color::from_rgb(0.02, 0.47, 0.34),
-                ai_ink: Color::from_rgb(0.34, 0.27, 0.88),
-                ai_soft: Color::from_rgb(0.945, 0.938, 1.0),
-                ai_border: Color::from_rgb(0.75, 0.72, 0.97),
-            }
-        }
     }
 }

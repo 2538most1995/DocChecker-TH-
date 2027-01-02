@@ -1,6 +1,6 @@
 [package]
 name = "doc-checker-th"
-version = "5.8.0"
+version = "5.9.0"
 description = "DocChecker TH — 100% Pure Rust Native macOS Companion ตรวจเอกสารราชการ 4 ชั้น + เอกสารทั่วไป + Live L4 ข้ามไฟล์ + Optional AI API"
 authors = ["DocChecker TH Team"]
 edition = "2021"
@@ -52,6 +52,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSRange",
     "NSString",
     "NSURL",
+    "NSUserDefaults",
     "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [
@@ -102,6 +103,7 @@ dispatch2 = "0.3"
 # 100% Pure Rust Native Windows UI (iced + cosmic-text HarfBuzz Thai Shaping + tiny-skia ไม่ต้องใช้ GPU + Win32 File Dialogs)
 [target.'cfg(target_os = "windows")'.dependencies]
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "smol", "advanced", "image", "canvas"] }
+tiny-skia = "0.11"
 rfd = "0.15"
 pdf-extract = "0.7"
 image = { version = "0.25", default-features = false, features = ["png"] }

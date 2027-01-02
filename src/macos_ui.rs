@@ -1,4 +1,4 @@
-//! 100% Pure Rust Native macOS UI v5.0 (AppKit + CoreText + CoreAnimation)
+//! 100% Pure Rust Native macOS UI (AppKit + CoreText + CoreAnimation)
 //!
 //! ยกระดับสู่ **Universal & Thai Gov 4-Layer Proofreader + Live L4 + Optional AI API**:
 //! - **แถบแจ้งเตือน Semantic Floating Toast เด่นชัด:** ขอบสี+แถบซ้าย+ไอคอน SF Symbol+เงา พื้นที่แนวตั้งกว้างไม่ตัดวรรณยุกต์ไทย
@@ -16,6 +16,7 @@ use crate::docx_parser::SectionType;
 use crate::macos_hotkeys::{apply_macos_hotkeys, install_and_apply_macos_hotkeys};
 use crate::shortcuts::{HotkeySpec, ShortcutAction, ShortcutConfig};
 use crate::spellcheck::SpellErrorKind;
+use crate::ui_design;
 use crate::universal_parser::{
     detect_format_from_path, human_location_label, is_supported_extension, DocumentFormat,
     SUPPORTED_EXTENSIONS,
@@ -37,7 +38,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSBezelStyle, NSBorderType, NSButton, NSCellImagePosition, NSColor, NSControl,
     NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEventMask, NSEventType,
     NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
@@ -52,7 +53,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSData, NSDictionary, NSNotification, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -60,11 +61,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PANEL_DEFAULT_W: f64 = 418.0;
-const PANEL_DEFAULT_H: f64 = 724.0;
+const SHOW_DOCK_ICON: &str = "ShowDockIcon";
+const PANEL_DEFAULT_W: f64 = ui_design::WINDOW_WIDTH as f64;
+const PANEL_DEFAULT_H: f64 = ui_design::WINDOW_HEIGHT as f64;
 const HEADER_H: f64 = 50.0;
-const ACTION_BAR_H: f64 = 44.0;
-const MODE_BAR_H: f64 = 34.0;
+const ACTION_BAR_H: f64 = 48.0;
+const MODE_BAR_H: f64 = 38.0;
 const SEG_BAR_H: f64 = 40.0;
 const FOOTER_H: f64 = 34.0;
 
@@ -318,6 +320,7 @@ struct SettingsWidgets {
     add_rule_btn: Retained<NSButton>,
     add_staff_btn: Retained<NSButton>,
     add_word_btn: Retained<NSButton>,
+    menu_only_btn: Retained<NSButton>,
     cancel_btn: Retained<NSButton>,
     save_btn: Retained<NSButton>,
     // Tab 0: Audit Mode + Org Core + Free Custom Rules
@@ -355,6 +358,7 @@ struct SettingsWidgets {
     ai_prov_claude: Retained<NSButton>,
     ai_prov_custom: Retained<NSButton>,
     ai_provider_state: AiProvider,
+    ai_presets: Vec<Retained<NSButton>>,
     ai_key_input: Retained<NSSecureTextField>,
     ai_model_input: Retained<NSTextField>,
     ai_endpoint_input: Retained<NSTextField>,
@@ -461,6 +465,14 @@ define_class!(
 
     unsafe impl NSObjectProtocol for AppController {}
 
+    unsafe impl NSApplicationDelegate for AppController {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn handle_reopen(&self, _app: &NSApplication, _has_windows: bool) -> bool {
+            self.show_panel();
+            false
+        }
+    }
+
     unsafe impl NSWindowDelegate for AppController {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
@@ -498,14 +510,15 @@ define_class!(
                 .unwrap_or(false);
 
             if is_right_click {
-                self.with_ui(|ui| {
-                    ui.status_item.setMenu(Some(&ui.tray_menu));
-                    if let Some(btn) = ui.status_item.button(mtm) {
+                // A menu action can synchronously reopen settings and borrow UI state.
+                if let Some((item, menu)) = self.with_ui(|ui| (ui.status_item.clone(), ui.tray_menu.clone())) {
+                    item.setMenu(Some(&menu));
+                    if let Some(btn) = item.button(mtm) {
                         let _: () =
                             unsafe { msg_send![&*btn, performClick: std::ptr::null::<AnyObject>()] };
                     }
-                    ui.status_item.setMenu(None);
-                });
+                    item.setMenu(None);
+                }
             } else {
                 self.toggle_panel();
             }
@@ -661,6 +674,36 @@ define_class!(
             self.rebuild_cards();
             self.rebuild_settings_lists();
             self.rebuild_summary_popup();
+        }
+
+        #[unsafe(method(onToggleMenuOnly:))]
+        fn on_toggle_menu_only(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let app = NSApplication::sharedApplication(mtm);
+            let show_dock = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
+            let applied = set_dock_visibility(&app, show_dock);
+            if applied {
+                NSUserDefaults::standardUserDefaults()
+                    .setBool_forKey(show_dock, &NSString::from_str(SHOW_DOCK_ICON));
+            }
+            let menu_only = app.activationPolicy() == NSApplicationActivationPolicy::Accessory;
+            if let Some((item, settings)) = self.with_ui(|ui| {
+                (ui.tray_menu.itemWithTag(DOCK_MENU_TAG),
+                 ui.settings.as_ref().map(|s| (s.panel.clone(), s.menu_only_btn.clone())))
+            }) {
+                if let Some(item) = item {
+                    item.setState(menu_only as isize);
+                }
+                if let Some((panel, checkbox)) = settings {
+                    checkbox.setState(menu_only as isize);
+                    if panel.isVisible() {
+                        panel.makeKeyAndOrderFront(None);
+                    }
+                }
+            }
+            if !applied {
+                self.show_toast("เปลี่ยนการแสดงไอคอนใน Dock ไม่สำเร็จ", ToastTone::Error);
+            }
         }
 
         #[unsafe(method(onHidePanel:))]
@@ -1146,12 +1189,12 @@ define_class!(
             };
             self.with_ui_mut(|ui| {
                 if let Some(s) = &mut ui.settings {
-                    s.ai_provider_state = AiProvider::Gemini;
+                    if s.ai_provider_state != AiProvider::Gemini {
+                        return;
+                    }
                     s.ai_model_input
                         .setStringValue(&NSString::from_str(model_name));
-                    s.ai_endpoint_input.setStringValue(&NSString::from_str(
-                        AiProvider::Gemini.default_endpoint(),
-                    ));
+
                 }
             });
             self.update_settings_styles();
@@ -1580,11 +1623,20 @@ impl AppController {
     fn select_ai_provider_in_settings(&self, provider: AiProvider) {
         self.with_ui_mut(|ui| {
             if let Some(s) = &mut ui.settings {
+                if s.ai_provider_state == provider {
+                    return;
+                }
+                let saved = ui.engine.ai_config();
+                let (key, model, endpoint) = if provider == saved.provider {
+                    (saved.api_key.as_str(), saved.effective_model(), saved.effective_endpoint())
+                } else {
+                    ("", provider.default_model(), provider.default_endpoint())
+                };
                 s.ai_provider_state = provider;
-                s.ai_model_input
-                    .setStringValue(&NSString::from_str(provider.default_model()));
-                s.ai_endpoint_input
-                    .setStringValue(&NSString::from_str(provider.default_endpoint()));
+                s.ai_key_input.setStringValue(&NSString::from_str(key));
+                s.ai_model_input.setStringValue(&NSString::from_str(model));
+                s.ai_endpoint_input.setStringValue(&NSString::from_str(endpoint));
+                s.ai_test_status.setStringValue(&NSString::from_str("ยังไม่ได้ทดสอบการเชื่อมต่อ"));
             }
         });
         self.update_settings_styles();
@@ -1894,8 +1946,10 @@ impl AppController {
             let res = engine.run_ai_audit_on_current();
             DispatchQueue::main().exec_async(move || {
                 with_main_controller(|ctrl| match res {
-                    Ok((updated, summary)) => {
-                        ctrl.apply_analysis_result(updated, None);
+                    Ok((_, summary)) => {
+                        if let Some(current) = engine.last_analysis() {
+                            ctrl.apply_analysis_result(current, None);
+                        }
                         ctrl.show_toast(&summary, ToastTone::Ai);
                     }
                     Err(err) => {
@@ -2061,6 +2115,9 @@ impl AppController {
             let show_free = tab == 3;
             ui.scroll_view.setHidden(show_free);
             ui.freetext_container.setHidden(!show_free);
+            if show_free {
+                ui.panel.makeFirstResponder(Some(&ui.freetext_view));
+            }
         });
         self.update_chrome_styles();
         if tab != 3 {
@@ -2293,7 +2350,7 @@ impl AppController {
                         DispatchQueue::main().exec_async(|| {
                             with_main_controller(|ctrl| {
                                 ctrl.show_status(
-                                    "ไม่พบเอกสารที่เปิดอยู่ (ลากไฟล์มาวาง กด 'เปิดไฟล์' หรือใช้แท็บ 'อิสระ' ได้)",
+                                    "ไม่พบเอกสารที่เปิดอยู่ (ลากไฟล์มาวาง กด 'เปิดไฟล์' หรือใช้แท็บ 'ข้อความ' ได้)",
                                 );
                             });
                         });
@@ -2400,6 +2457,9 @@ impl AppController {
     fn apply_analysis_result(&self, analysis: FullAnalysisResult, mode_override: Option<String>) {
         self.with_ui_mut(|ui| {
             ui.visible_card_limit = 25;
+            if ui.category_filter.is_some_and(|cat| !analysis.consistency.issues.iter().any(|i| i.category == cat)) {
+                ui.category_filter = None;
+            }
             if let Some(m) = mode_override {
                 ui.sync_mode_label = m;
             }
@@ -2414,14 +2474,7 @@ impl AppController {
                 ui.format_badge
                     .setStringValue(&NSString::from_str(&format!(" {} ", fmt.short_badge())));
                 ui.format_badge.sizeToFit();
-                let bf = ui.format_badge.frame();
-                ui.format_badge.setFrame(rect(
-                    152.0,
-                    16.0,
-                    (bf.size.width + 6.0).max(40.0),
-                    17.0,
-                ));
-                ui.format_badge.setHidden(false);
+                position_format_badge(ui);
             }
         });
         self.update_chrome_styles();
@@ -2840,7 +2893,20 @@ impl AppController {
             set_layer_bg(&ui.footer_sep, &p.hairline);
             ui.brand_title.setTextColor(Some(&p.ink_primary));
 
-            let cur_fmt = ui.engine.last_analysis().and_then(|a| a.format);
+            let current = ui.engine.last_analysis();
+            if current.is_none() {
+                let ready = if ui.engine.ai_config().is_ready() {
+                    "พร้อมตรวจออฟไลน์และ AI"
+                } else {
+                    "พร้อมตรวจออฟไลน์"
+                };
+                ui.footer_file.setStringValue(&NSString::from_str(ready));
+                let shortcut = ui.engine.shortcut_config().toggle_window.display_label();
+                ui.footer_meta.setStringValue(&NSString::from_str(&format!(
+                    "v{} · {shortcut}", env!("CARGO_PKG_VERSION")
+                )));
+            }
+            let cur_fmt = current.as_ref().and_then(|a| a.format);
             let (badge_bg, badge_fg) = match cur_fmt {
                 Some(
                     DocumentFormat::ExcelWorkbook
@@ -2905,21 +2971,21 @@ impl AppController {
             // Universal Action Bar Buttons (Image Hugs Title tightly — ZERO awkward gap!)
             style_flat_button(
                 &ui.detect_btn,
-                "ตรวจแอปที่เปิด",
-                12.0,
+                "ตรวจเอกสารที่เปิด",
+                13.0,
                 true,
-                &p.primary_btn_bg,
-                &p.primary_btn_fg,
+                &p.primary_bg,
+                &p.primary_fg,
                 None,
                 9.0,
             );
             ui.detect_btn.setImageHugsTitle(true);
-            ui.detect_btn.setContentTintColor(Some(&p.primary_btn_fg));
+            ui.detect_btn.setContentTintColor(Some(&p.primary_fg));
 
             style_flat_button(
                 &ui.pick_btn,
                 "เปิดไฟล์",
-                12.0,
+                13.0,
                 true,
                 &p.card_bg,
                 &p.ink_primary,
@@ -2939,42 +3005,23 @@ impl AppController {
             set_layer_radius(&ui.mode_track, 8.0);
             let cur_mode = ui.engine.master_profile().effective_audit_mode();
             let clear_bg = NSColor::clearColor();
-            let white = rgb(1.0, 1.0, 1.0, 1.0);
-            let mode_buttons = [
+            for (btn, mode) in [
                 (&ui.mode_btn_master, AuditMode::AgencyMaster),
                 (&ui.mode_btn_external, AuditMode::ExternalMajority),
                 (&ui.mode_btn_general, AuditMode::General),
-            ];
-            for (btn, mode) in mode_buttons {
-                let is_active = cur_mode == mode;
-                let (bg, fg, border) = if is_active {
-                    match mode {
-                        AuditMode::AgencyMaster => (&p.primary_btn_bg, &p.primary_btn_fg, None),
-                        AuditMode::ExternalMajority => (&p.accent, &white, None),
-                        AuditMode::General => (&p.card_bg, &p.ink_primary, Some(&p.card_border)),
-                    }
-                } else {
-                    (&clear_bg, &p.ink_secondary, None)
-                };
+            ] {
+                let active = cur_mode == mode;
+                btn.setToolTip(Some(&NSString::from_str(mode.full_description())));
                 style_flat_button(
-                    btn,
-                    mode.pill_label(),
-                    10.5,
-                    is_active,
-                    bg,
-                    fg,
-                    border.map(|v| &**v),
-                    6.5,
+                    btn, ui_design::mode_title(mode), 12.0, active,
+                    if active { &p.card_bg } else { &clear_bg },
+                    if active { &p.accent } else { &p.ink_secondary },
+                    None, 7.0,
                 );
             }
 
-            // 4-Way Minimal Segmented Bar
-            set_layer_bg(&ui.seg_track, &p.seg_track);
-            set_layer_radius(&ui.seg_track, 9.0);
-
-            let (c_count, s_count) = ui
-                .engine
-                .last_analysis()
+            set_layer_bg(&ui.seg_track, &clear_bg);
+            let (c_count, s_count) = current
                 .map(|a| (a.consistency.issue_count, a.grouped_spelling_issues().len()))
                 .unwrap_or((0, 0));
             let l4_count = ui
@@ -2983,45 +3030,28 @@ impl AppController {
                 .map(|r| r.issue_count)
                 .unwrap_or(0);
 
-            let tabs = [
-                (&ui.seg_btn_consistency, format!("สอดคล้อง {c_count}")),
-                (&ui.seg_btn_spelling, format!("คำผิด {s_count}")),
-                (
-                    &ui.seg_btn_crossdoc,
-                    if l4_count > 0 {
-                        format!("ชุด L4 · {l4_count}")
-                    } else {
-                        "ชุด L4".to_string()
-                    },
-                ),
-                (&ui.seg_btn_freetext, "อิสระ".to_string()),
+            let tabs = ui_design::tab_titles(c_count, s_count, l4_count);
+            let buttons = [
+                &ui.seg_btn_consistency, &ui.seg_btn_spelling,
+                &ui.seg_btn_crossdoc, &ui.seg_btn_freetext,
             ];
-            let clear_bg = NSColor::clearColor();
-            for (idx, (btn, title)) in tabs.iter().enumerate() {
-                let is_active = ui.active_tab == idx;
+            for (idx, btn) in buttons.iter().enumerate() {
+                let active = ui.active_tab == idx;
                 style_flat_button(
-                    btn,
-                    title,
-                    11.0,
-                    is_active,
-                    if is_active { &p.card_bg } else { &clear_bg },
-                    if is_active {
-                        &p.ink_primary
-                    } else {
-                        &p.ink_secondary
-                    },
-                    if is_active {
-                        Some(&p.card_border)
-                    } else {
-                        None
-                    },
-                    7.0,
+                    btn, &tabs[idx], 12.5, active,
+                    if active { &p.accent_soft } else { &clear_bg },
+                    if active { &p.accent } else { &p.ink_secondary },
+                    None, 8.0,
                 );
             }
+            ui.seg_btn_crossdoc.setToolTip(Some(&NSString::from_str("ตรวจข้อมูลข้ามเอกสารหลายฉบับ")));
 
             // Free-Text Container Styling
             style_card_layer(&ui.freetext_card, &p);
             ui.freetext_hint.setTextColor(Some(&p.ink_secondary));
+            set_layer_bg(&ui.freetext_scroll, &p.window_bg);
+            set_layer_border(&ui.freetext_scroll, &p.card_border, 1.0);
+            set_layer_radius(&ui.freetext_scroll, 8.0);
             ui.freetext_view.setTextColor(Some(&p.ink_primary));
             ui.freetext_view
                 .setInsertionPointColor(Some(&p.ink_primary));
@@ -3050,8 +3080,8 @@ impl AppController {
                 "ตรวจข้อความนี้",
                 12.0,
                 true,
-                &p.primary_btn_bg,
-                &p.primary_btn_fg,
+                &p.primary_bg,
+                &p.primary_fg,
                 None,
                 8.0,
             );
@@ -3075,58 +3105,58 @@ impl AppController {
 
             ui.root_view.setFrame(rect(0.0, 0.0, w, h));
 
-            // Header (6 crisp 26x26 icons with tight 27px stride)
             ui.header_bar.setFrame(rect(0.0, 0.0, w, HEADER_H));
             ui.header_sep.setFrame(rect(0.0, HEADER_H - 1.0, w, 1.0));
-            let iy = 12.0;
-            ui.hide_btn.setFrame(rect(w - 36.0, iy, 26.0, 26.0));
-            ui.settings_btn.setFrame(rect(w - 63.0, iy, 26.0, 26.0));
-            ui.theme_btn.setFrame(rect(w - 90.0, iy, 26.0, 26.0));
-            ui.clip_btn.setFrame(rect(w - 117.0, iy, 26.0, 26.0));
-            ui.export_btn.setFrame(rect(w - 144.0, iy, 26.0, 26.0));
-            ui.pin_btn.setFrame(rect(w - 171.0, iy, 26.0, 26.0));
+            let stride = if w < 390.0 { 28.0 } else { 32.0 };
+            for (i, btn) in [
+                &ui.hide_btn, &ui.settings_btn, &ui.theme_btn, &ui.clip_btn,
+                &ui.export_btn, &ui.pin_btn,
+            ].iter().enumerate() {
+                btn.setFrame(rect(w - 38.0 - stride * i as f64, 11.0, 28.0, 28.0));
+            }
+            position_format_badge(ui);
 
             // Universal Action Bar
             let ay = HEADER_H + 10.0;
-            let right_icon_w = 34.0;
+            let right_icon_w = 36.0;
             let gap = 7.0;
             let avail = w - 28.0 - right_icon_w - gap * 2.0;
             let detect_w = (avail * 0.56).max(128.0);
             let pick_w = (avail - detect_w).max(96.0);
-            ui.detect_btn.setFrame(rect(14.0, ay, detect_w, 33.0));
+            ui.detect_btn.setFrame(rect(14.0, ay, detect_w, 36.0));
             ui.pick_btn
-                .setFrame(rect(14.0 + detect_w + gap, ay, pick_w, 33.0));
+                .setFrame(rect(14.0 + detect_w + gap, ay, pick_w, 36.0));
             ui.refresh_btn
-                .setFrame(rect(w - 14.0 - right_icon_w, ay, right_icon_w, 33.0));
+                .setFrame(rect(w - 14.0 - right_icon_w, ay, right_icon_w, 36.0));
 
             // 3-Way Audit Mode Bar (หน่วยงานเรา Master | ที่อื่น เสียงข้างมาก | ทั่วไป)
             let my = HEADER_H + ACTION_BAR_H + 8.0;
             let track_w = w - 28.0;
-            ui.mode_track.setFrame(rect(14.0, my, track_w, 28.0));
+            ui.mode_track.setFrame(rect(14.0, my, track_w, 32.0));
             let m_inner = track_w - 10.0;
-            let mw0 = (m_inner * 0.39).round();
-            let mw1 = (m_inner * 0.42).round();
+            let mw0 = (m_inner * 0.36).round();
+            let mw1 = (m_inner * 0.36).round();
             let mw2 = m_inner - mw0 - mw1;
-            ui.mode_btn_master.setFrame(rect(3.0, 3.0, mw0, 22.0));
+            ui.mode_btn_master.setFrame(rect(3.0, 3.0, mw0, 26.0));
             ui.mode_btn_external
-                .setFrame(rect(5.0 + mw0, 3.0, mw1, 22.0));
+                .setFrame(rect(5.0 + mw0, 3.0, mw1, 26.0));
             ui.mode_btn_general
-                .setFrame(rect(7.0 + mw0 + mw1, 3.0, mw2, 22.0));
+                .setFrame(rect(7.0 + mw0 + mw1, 3.0, mw2, 26.0));
 
             // 4-Way Segmented Bar
             let sy = my + MODE_BAR_H;
-            ui.seg_track.setFrame(rect(14.0, sy, track_w, 33.0));
+            ui.seg_track.setFrame(rect(14.0, sy, track_w, 36.0));
             let inner_w = track_w - 12.0;
             let w0 = (inner_w * 0.30).round();
-            let w1 = (inner_w * 0.24).round();
+            let w1 = (inner_w * 0.23).round();
             let w2 = (inner_w * 0.25).round();
             let w3 = inner_w - w0 - w1 - w2;
-            ui.seg_btn_consistency.setFrame(rect(3.0, 3.0, w0, 27.0));
-            ui.seg_btn_spelling.setFrame(rect(5.0 + w0, 3.0, w1, 27.0));
+            ui.seg_btn_consistency.setFrame(rect(3.0, 3.0, w0, 30.0));
+            ui.seg_btn_spelling.setFrame(rect(5.0 + w0, 3.0, w1, 30.0));
             ui.seg_btn_crossdoc
-                .setFrame(rect(7.0 + w0 + w1, 3.0, w2, 27.0));
+                .setFrame(rect(7.0 + w0 + w1, 3.0, w2, 30.0));
             ui.seg_btn_freetext
-                .setFrame(rect(9.0 + w0 + w1 + w2, 3.0, w3, 27.0));
+                .setFrame(rect(9.0 + w0 + w1 + w2, 3.0, w3, 30.0));
 
             // Main Content Area (Toast floats cleanly above footer — zero wasted static bar!)
             let content_top = sy + SEG_BAR_H;
@@ -3141,10 +3171,11 @@ impl AppController {
             let card_h = (content_h - 14.0).max(120.0);
             ui.freetext_card.setFrame(rect(14.0, 4.0, card_w, card_h));
             ui.freetext_hint
-                .setFrame(rect(14.0, 12.0, card_w - 28.0, 32.0));
-            let editor_h = (card_h - 102.0).max(80.0);
+                .setFrame(rect(14.0, 12.0, card_w - 28.0, 40.0));
+            let editor_y = if card_w < 360.0 { 56.0 } else { 40.0 };
+            let editor_h = (card_h - editor_y - 54.0).max(80.0);
             ui.freetext_scroll
-                .setFrame(rect(12.0, 48.0, card_w - 24.0, editor_h));
+                .setFrame(rect(12.0, editor_y, card_w - 24.0, editor_h));
             ui.freetext_view
                 .setFrame(rect(0.0, 0.0, card_w - 24.0, editor_h));
             let btn_y = card_h - 42.0;
@@ -3169,9 +3200,9 @@ impl AppController {
             ui.footer_bar.setFrame(rect(0.0, h - FOOTER_H, w, FOOTER_H));
             ui.footer_sep.setFrame(rect(0.0, 0.0, w, 1.0));
             ui.footer_dot.setFrame(rect(14.0, 13.5, 7.0, 7.0));
-            ui.footer_meta.setFrame(rect(w - 196.0, 9.0, 182.0, 16.0));
-            ui.footer_file
-                .setFrame(rect(28.0, 9.0, (w - 230.0).max(80.0), 16.0));
+            let meta_w = (w * 0.41).min(182.0);
+            ui.footer_meta.setFrame(rect(w - 14.0 - meta_w, 9.0, meta_w, 17.0));
+            ui.footer_file.setFrame(rect(28.0, 9.0, w - 50.0 - meta_w, 17.0));
         });
         self.style_and_layout_toast();
     }
@@ -3263,9 +3294,9 @@ impl AppController {
                         let ok_card = build_empty_state_card(
                             card_w,
                             true,
-                            "เอกสารทั้งชุดสอดคล้องกันสมบูรณ์ (Layer 4)",
+                            "ไม่พบข้อมูลขัดแย้งข้ามเอกสาร",
                             &format!(
-                                "เทียบข้าม {} ฉบับแล้ว: ลำดับเวลา วงเงิน รหัสงบประมาณ และชื่อโครงการตรงกันทุกฉบับ",
+                                "ตรวจข้อมูลที่อ่านได้จากเอกสาร {} ฉบับแล้ว",
                                 report.document_count
                             ),
                             &palette,
@@ -3313,8 +3344,8 @@ impl AppController {
                 }
             } else if let Some(report) = analysis {
                 let doc_format = report.format;
-                if active_tab == 0 {
-                    // แถบ AI Assist เสริม
+                {
+                    // Both document result tabs can request an AI review.
                     let ai_bar = self.build_ai_assist_bar(
                         card_w,
                         &ai_cfg,
@@ -3331,6 +3362,8 @@ impl AppController {
                     doc_view.addSubview(&ai_bar);
                     y += ah + 8.0;
 
+                }
+                if active_tab == 0 {
                     // การ์ดสรุปสิ่งที่ต้องแก้ไข (Executive Fix Summary แบบกระชับ พร้อมปุ่มคัดลอกและกระโดดไปจุดแก้)
                     let fix_sum = report.build_fix_summary();
                     let sum_card = self.build_fix_summary_card(
@@ -3351,10 +3384,10 @@ impl AppController {
                     if issues.is_empty() {
                         let clean_title = match audit_mode {
                             AuditMode::AgencyMaster => {
-                                "ผ่านครบ Master + 3 ชั้น (L1 สารบรรณ · L2 องค์ประกอบ · L3 คณิต)"
+                                "ไม่พบข้อมูลขัดแย้งกับเกณฑ์หน่วยงาน"
                             }
                             AuditMode::ExternalMajority => {
-                                "ผ่านเกณฑ์เสียงข้างมาก + ระเบียบ สกร. ทั่วไป ไม่พบจุดผิดปกติ"
+                                "ไม่พบข้อมูลขัดแย้งในเอกสาร"
                             }
                             AuditMode::General => "ไม่พบความขัดแย้งของข้อมูลและตัวเลข",
                         };
@@ -3497,22 +3530,36 @@ impl AppController {
                 let card = build_empty_state_card(
                     card_w,
                     false,
-                    "พร้อมตรวจเอกสารทุกชนิด (L1–L4 + AI เสริม)",
-                    "ลาก 1 ไฟล์มาวางเพื่อตรวจทันที · ลากหลายไฟล์หรือโฟลเดอร์เพื่อตรวจข้ามเอกสาร (L4)\nรองรับ Word · Excel · PowerPoint · PDF · CSV · คลิปบอร์ด · ข้อความอิสระ",
+                    ui_design::EMPTY_TITLE,
+                    ui_design::EMPTY_HINT,
                     &palette,
                     mtm,
                 );
                 let ch = card.frame().size.height;
-                card.setFrameOrigin(NSPoint::new(pad_x, y + 16.0));
+                let start = make_blank_button(
+                    self.as_target(), sel!(onSelectTabFreeText:),
+                    rect((card_w - 148.0) / 2.0, ch, 148.0, 34.0), mtm,
+                );
+                style_flat_button(&start, "ตรวจข้อความ", 13.0, true, &palette.accent_soft,
+                    &palette.accent, None, 9.0);
+                if let Some(img) = sf_symbol_sized("text.alignleft", "ข้อความ", 12.0) {
+                    start.setImage(Some(&img));
+                    start.setImagePosition(NSCellImagePosition::ImageLeading);
+                    start.setImageHugsTitle(true);
+                    start.setContentTintColor(Some(&palette.accent));
+                }
+                card.addSubview(&start);
+                card.setFrameSize(NSSize::new(card_w, ch + 60.0));
+                let viewport = self.with_ui(|ui| ui.scroll_view.bounds().size.height).unwrap_or(0.0);
+                y += ((viewport - ch - 80.0) * 0.28).max(0.0);
+                card.setFrameOrigin(NSPoint::new(pad_x, y));
                 doc_view.addSubview(&card);
-                y += ch + 28.0;
+                y += ch + 60.0;
             }
 
-            let total_h = y.max(
-                self.with_ui(|ui| ui.scroll_view.bounds().size.height)
-                    .unwrap_or(200.0),
-            );
-            doc_view.setFrameSize(NSSize::new(content_w, total_h + 18.0));
+            let viewport_h = self.with_ui(|ui| ui.scroll_view.bounds().size.height)
+                .unwrap_or(200.0);
+            doc_view.setFrameSize(NSSize::new(content_w, (y + 12.0).max(viewport_h)));
 
             self.with_ui_mut(|ui| {
                 ui.actions = actions;
@@ -3563,7 +3610,7 @@ impl AppController {
             let btn_title = if ai_running {
                 "กำลังตรวจด้วย AI..."
             } else {
-                "ตรวจลึกด้วย AI"
+                "ตรวจด้วย AI"
             };
             let run_tag = actions.len() as isize;
             actions.push(UiAction::RunAiSingleDoc);
@@ -3572,8 +3619,8 @@ impl AppController {
                 run_tag,
                 self.as_target(),
                 sel!(onCardAction:),
-                &palette.ai_ink,
-                &rgb(1.0, 1.0, 1.0, 1.0),
+                &palette.primary_bg,
+                &palette.primary_fg,
                 None,
                 7.0,
                 mtm,
@@ -3582,7 +3629,7 @@ impl AppController {
                 run_btn.setImage(Some(&img));
                 run_btn.setImagePosition(NSCellImagePosition::ImageLeading);
                 run_btn.setImageHugsTitle(true);
-                run_btn.setContentTintColor(Some(&rgb(1.0, 1.0, 1.0, 1.0)));
+                run_btn.setContentTintColor(Some(&palette.primary_fg));
                 let f = run_btn.frame();
                 run_btn.setFrameSize(NSSize::new(f.size.width + 18.0, 25.0));
             }
@@ -3613,7 +3660,7 @@ impl AppController {
             let cfg_tag = actions.len() as isize;
             actions.push(UiAction::OpenAiSettings);
             let cfg_btn = make_text_link_button(
-                "✨ เชื่อมต่อ AI API",
+                "ตั้งค่า AI",
                 cfg_tag,
                 self.as_target(),
                 sel!(onCardAction:),
@@ -3695,8 +3742,8 @@ impl AppController {
             "ดึงทุกไฟล์ที่เปิดอยู่",
             11.5,
             true,
-            &palette.primary_btn_bg,
-            &palette.primary_btn_fg,
+            &palette.primary_bg,
+            &palette.primary_fg,
             None,
             8.0,
         );
@@ -3704,7 +3751,7 @@ impl AppController {
             all_open_btn.setImage(Some(&img));
             all_open_btn.setImagePosition(NSCellImagePosition::ImageLeading);
             all_open_btn.setImageHugsTitle(true);
-            all_open_btn.setContentTintColor(Some(&palette.primary_btn_fg));
+            all_open_btn.setContentTintColor(Some(&palette.primary_fg));
         }
         card.addSubview(&all_open_btn);
 
@@ -3762,15 +3809,15 @@ impl AppController {
             let ai_lbl = if ai_running {
                 "กำลังตรวจ AI..."
             } else {
-                "✨ AI ข้ามไฟล์"
+                "AI ข้ามไฟล์"
             };
             let ai_btn = make_chip_button(
                 ai_lbl,
                 ai_tag,
                 self.as_target(),
                 sel!(onCardAction:),
-                &palette.ai_ink,
-                &rgb(1.0, 1.0, 1.0, 1.0),
+                &palette.primary_bg,
+                &palette.primary_fg,
                 None,
                 7.0,
                 mtm,
@@ -3923,12 +3970,12 @@ impl AppController {
                 self.as_target(),
                 sel!(onCardAction:),
                 if is_active {
-                    &palette.primary_btn_bg
+                    &palette.primary_bg
                 } else {
                     &palette.card_bg
                 },
                 if is_active {
-                    &palette.primary_btn_fg
+                    &palette.primary_fg
                 } else {
                     &palette.ink_secondary
                 },
@@ -4470,7 +4517,7 @@ impl AppController {
             SpellErrorKind::UnicodeAnomaly => "L1 · สระ/วรรณยุกต์ผิดลำดับ",
             SpellErrorKind::CommonTypo => "L1 · คำที่มักเขียนผิด",
             SpellErrorKind::UnknownWord => "L1 · คำที่อาจพิมพ์ตก/เพี้ยน",
-            SpellErrorKind::AiSpelling => "✨ AI · คำสะกดผิด/ตกหล่น",
+            SpellErrorKind::AiSpelling => "AI · คำสะกดผิด/ตกหล่น",
         };
         let kind_color = if issue.kind == SpellErrorKind::AiSpelling {
             &palette.ai_ink
@@ -4494,15 +4541,31 @@ impl AppController {
         card.addSubview(&loc_lbl);
         y += 20.0;
 
-        let (word_lbl, wh) =
-            make_wrapping_label(&issue.word, 14.0, true, &palette.danger, iw, mtm);
-        word_lbl.setFrame(rect(ix, y, iw, wh));
+        // Measure the actual Thai glyphs. Wrap long corrections below the source.
+        let (word_lbl, wh) = make_wrapping_label(&issue.word, 16.0, true, &palette.danger, iw, mtm);
+        let original_w = word_lbl.sizeThatFits(NSSize::new(iw, 1000.0)).width.ceil().min(iw);
+        word_lbl.setFrame(rect(ix, y, original_w, wh));
         card.addSubview(&word_lbl);
-        y += wh + 5.0;
+        let mut row_h = wh;
+        if let Some(first) = issue.suggestions.first() {
+            let (fix_lbl, fh) = make_wrapping_label(first, 16.0, true, &palette.ok_ink, iw - 28.0, mtm);
+            let fix_w = fix_lbl.sizeThatFits(NSSize::new(iw - 28.0, 1000.0)).width.ceil();
+            let inline = original_w + 28.0 + fix_w <= iw;
+            let ax = if inline { original_w } else { 0.0 };
+            let ay = if inline { y } else { y + wh + 2.0 };
+            let arrow = make_single_label("→", 15.0, false, &palette.ink_muted, mtm);
+            arrow.setAlignment(NSTextAlignment::Center);
+            arrow.setFrame(rect(ix + ax, ay + 1.0, 28.0, 21.0));
+            card.addSubview(&arrow);
+            fix_lbl.setFrame(rect(ix + ax + 28.0, ay, iw - ax - 28.0, fh));
+            card.addSubview(&fix_lbl);
+            row_h = wh.max(ay - y + fh);
+        }
+        y += row_h + 7.0;
 
         let (quote_lbl, qh) = make_wrapping_label(
             &issue.context_snippet,
-            11.5,
+            13.0,
             false,
             &palette.ink_secondary,
             iw - 10.0,
@@ -4516,6 +4579,15 @@ impl AppController {
         card.addSubview(&quote_lbl);
         y += qh + 10.0;
 
+        if issue.kind == SpellErrorKind::AiSpelling && !issue.reason.trim().is_empty() {
+            let (reason, rh) = make_wrapping_label(
+                &issue.reason, 12.0, false, &palette.ai_ink, iw, mtm,
+            );
+            reason.setFrame(rect(ix, y, iw, rh));
+            card.addSubview(&reason);
+            y += rh + 9.0;
+        }
+
         let can_live_replace = matches!(
             doc_format,
             None | Some(
@@ -4527,7 +4599,7 @@ impl AppController {
 
         if !issue.suggestions.is_empty() {
             let mut sx = ix;
-            for sug in &issue.suggestions {
+            for (idx, sug) in issue.suggestions.iter().enumerate() {
                 let tag = actions.len() as isize;
                 if can_live_replace {
                     actions.push(UiAction::Replace {
@@ -4541,7 +4613,9 @@ impl AppController {
                 } else {
                     actions.push(UiAction::Copy { text: sug.clone() });
                 }
-                let pill_label = if can_live_replace {
+                let pill_label = if idx == 0 {
+                    if can_live_replace { "แก้คำนี้".to_string() } else { "คัดลอกคำแนะนำ".to_string() }
+                } else if can_live_replace {
                     format!("แก้เป็น \"{sug}\"")
                 } else {
                     format!("คัดลอก \"{sug}\"")
@@ -4557,7 +4631,9 @@ impl AppController {
                     7.0,
                     mtm,
                 );
-                let bw = btn.frame().size.width;
+                let bw = btn.frame().size.width.min(iw);
+                btn.setFrameSize(NSSize::new(bw, 25.0));
+                btn.setToolTip(Some(&NSString::from_str(sug)));
                 if sx > ix && sx + bw > width - 14.0 {
                     sx = ix;
                     y += 28.0;
@@ -4664,24 +4740,18 @@ impl AppController {
         add_btn.setFrameOrigin(NSPoint::new(width - 14.0 - aw, y));
         card.addSubview(&add_btn);
 
-        let copy_target = issue
-            .suggestions
-            .first()
-            .cloned()
-            .unwrap_or_else(|| issue.word.clone());
-        let copy_tag = actions.len() as isize;
-        actions.push(UiAction::Copy { text: copy_target });
-        let copy_btn = make_text_link_button(
-            "คัดลอก",
-            copy_tag,
-            self.as_target(),
-            sel!(onCardAction:),
-            &palette.ink_secondary,
-            mtm,
-        );
-        let cw = copy_btn.frame().size.width;
-        copy_btn.setFrameOrigin(NSPoint::new(width - 14.0 - aw - 8.0 - cw, y));
-        card.addSubview(&copy_btn);
+        if can_live_replace || issue.suggestions.is_empty() {
+            let copy_target = issue.suggestions.first().unwrap_or(&issue.word).clone();
+            let copy_tag = actions.len() as isize;
+            actions.push(UiAction::Copy { text: copy_target });
+            let copy_btn = make_text_link_button(
+                "คัดลอก", copy_tag, self.as_target(), sel!(onCardAction:),
+                &palette.ink_secondary, mtm,
+            );
+            let cw = copy_btn.frame().size.width;
+            copy_btn.setFrameOrigin(NSPoint::new(width - 14.0 - aw - 8.0 - cw, y));
+            card.addSubview(&copy_btn);
+        }
 
         card.setFrameSize(NSSize::new(width, y + 30.0));
         card
@@ -5148,8 +5218,8 @@ impl AppController {
                     "ปิด",
                     12.0,
                     true,
-                    &p.primary_btn_bg,
-                    &p.primary_btn_fg,
+                    &p.primary_bg,
+                    &p.primary_fg,
                     None,
                     8.0,
                 );
@@ -5235,7 +5305,7 @@ impl AppController {
                         ai.effective_model()
                     )
                 } else {
-                    "โหมดปัจจุบัน: ออฟไลน์ Pure Rust 100% (ใส่ API Key และเปิดใช้งานเพื่อเสริมการตรวจด้วย AI)"
+                    "กำลังใช้งานแบบออฟไลน์"
                         .to_string()
                 };
                 s.ai_test_status
@@ -5277,7 +5347,7 @@ impl AppController {
                 set_layer_bg(&s.bot_sep, &p.hairline);
 
                 // Audit Mode Pills (Tab 0 — 3 โหมดชัดเจน)
-                let white = rgb(1.0, 1.0, 1.0, 1.0);
+                let selected_text = p.primary_fg.clone();
                 let is_master = s.audit_mode_state == AuditMode::AgencyMaster;
                 let is_ext = s.audit_mode_state == AuditMode::ExternalMajority;
                 let is_gen = s.audit_mode_state == AuditMode::General;
@@ -5287,12 +5357,12 @@ impl AppController {
                     11.0,
                     is_master,
                     if is_master {
-                        &p.primary_btn_bg
+                        &p.primary_bg
                     } else {
                         &p.card_bg
                     },
                     if is_master {
-                        &p.primary_btn_fg
+                        &p.primary_fg
                     } else {
                         &p.ink_secondary
                     },
@@ -5308,8 +5378,8 @@ impl AppController {
                     "หน่วยงานอื่น (เสียงข้างมาก)",
                     11.0,
                     is_ext,
-                    if is_ext { &p.accent } else { &p.card_bg },
-                    if is_ext { &white } else { &p.ink_secondary },
+                    if is_ext { &p.primary_bg } else { &p.card_bg },
+                    if is_ext { &selected_text } else { &p.ink_secondary },
                     if is_ext { None } else { Some(&p.card_border) },
                     8.0,
                 );
@@ -5319,12 +5389,12 @@ impl AppController {
                     11.0,
                     is_gen,
                     if is_gen {
-                        &p.primary_btn_bg
+                        &p.primary_bg
                     } else {
                         &p.card_bg
                     },
                     if is_gen {
-                        &p.primary_btn_fg
+                        &p.primary_fg
                     } else {
                         &p.ink_secondary
                     },
@@ -5340,19 +5410,19 @@ impl AppController {
                 style_flat_button(
                     &s.ai_enable_btn,
                     if s.ai_enabled_state {
-                        "เปิดใช้งาน AI ช่วยตรวจเสริม : เปิด (ON)"
+                        "เปิดใช้ AI ช่วยตรวจแล้ว"
                     } else {
-                        "เปิดใช้งาน AI ช่วยตรวจเสริม : ปิด (ใช้ระบบ Pure Rust ปกติ)"
+                        "ปิด AI อยู่ · คลิกเพื่อเปิดใช้งาน"
                     },
                     12.0,
                     true,
                     if s.ai_enabled_state {
-                        &p.ai_ink
+                        &p.primary_bg
                     } else {
                         &p.card_bg
                     },
                     if s.ai_enabled_state {
-                        &white
+                        &selected_text
                     } else {
                         &p.ink_primary
                     },
@@ -5367,9 +5437,9 @@ impl AppController {
                 style_flat_button(
                     &s.ai_auto_btn,
                     if s.ai_auto_state {
-                        "ตรวจลึกด้วย AI อัตโนมัติหลังตรวจปกติ : เปิด (ON)"
+                        "ตรวจด้วย AI อัตโนมัติหลังตรวจออฟไลน์"
                     } else {
-                        "ตรวจลึกด้วย AI เฉพาะเมื่อกดปุ่มเอง : แนะนำ (ประหยัดโควตา)"
+                        "ตรวจด้วย AI เฉพาะเมื่อกดปุ่ม"
                     },
                     11.5,
                     s.ai_auto_state,
@@ -5391,6 +5461,13 @@ impl AppController {
                     8.0,
                 );
 
+                for preset in &s.ai_presets {
+                    preset.setHidden(s.ai_provider_state != AiProvider::Gemini);
+                    let text = preset.title().to_string();
+                    style_flat_button(preset, &text, 11.5, true, &p.ai_soft, &p.ai_ink, Some(&p.ai_border), 7.0);
+                }
+                s.ai_model_input.setPlaceholderString(Some(&NSString::from_str(s.ai_provider_state.default_model())));
+                s.ai_endpoint_input.setPlaceholderString(Some(&NSString::from_str(s.ai_provider_state.default_endpoint())));
                 let prov_btns = [
                     (&s.ai_prov_gemini, AiProvider::Gemini, "Gemini"),
                     (&s.ai_prov_openai, AiProvider::OpenAi, "OpenAI"),
@@ -5408,9 +5485,9 @@ impl AppController {
                         lbl,
                         11.5,
                         active,
-                        if active { &p.ai_ink } else { &p.card_bg },
+                        if active { &p.primary_bg } else { &p.card_bg },
                         if active {
-                            &white
+                            &selected_text
                         } else {
                             &p.ink_secondary
                         },
@@ -5446,8 +5523,8 @@ impl AppController {
                     "+ เพิ่มหัวข้อ",
                     11.5,
                     true,
-                    &p.primary_btn_bg,
-                    &p.primary_btn_fg,
+                    &p.primary_bg,
+                    &p.primary_fg,
                     None,
                     7.0,
                 );
@@ -5456,8 +5533,8 @@ impl AppController {
                     "+ เพิ่มบุคลากร",
                     11.5,
                     true,
-                    &p.primary_btn_bg,
-                    &p.primary_btn_fg,
+                    &p.primary_bg,
+                    &p.primary_fg,
                     None,
                     7.0,
                 );
@@ -5466,8 +5543,8 @@ impl AppController {
                     "+ เพิ่มคำ",
                     12.0,
                     true,
-                    &p.primary_btn_bg,
-                    &p.primary_btn_fg,
+                    &p.primary_bg,
+                    &p.primary_fg,
                     None,
                     7.0,
                 );
@@ -5486,8 +5563,8 @@ impl AppController {
                     "บันทึกและตรวจใหม่",
                     12.0,
                     true,
-                    &p.primary_btn_bg,
-                    &p.primary_btn_fg,
+                    &p.primary_bg,
+                    &p.primary_fg,
                     None,
                     8.0,
                 );
@@ -5530,7 +5607,7 @@ impl AppController {
                             12.0,
                             on,
                             if on { &p.accent } else { &p.card_bg },
-                            if on { &white } else { &p.ink_secondary },
+                            if on { &selected_text } else { &p.ink_secondary },
                             if on { None } else { Some(&p.card_border) },
                             6.5,
                         );
@@ -5583,8 +5660,8 @@ impl AppController {
                     (&s.tab_org_btn, "หน่วยงาน"),
                     (&s.tab_staff_btn, "บุคลากร"),
                     (&s.tab_dict_btn, "พจนานุกรม"),
-                    (&s.tab_ai_btn, "✨ AI API"),
-                    (&s.tab_shortcut_btn, "⌨ คีย์ลัด"),
+                    (&s.tab_ai_btn, "AI API"),
+                    (&s.tab_shortcut_btn, "คีย์ลัด"),
                 ];
                 for (i, (b, title)) in btns.iter().enumerate() {
                     let active = i == tab_idx;
@@ -5626,7 +5703,7 @@ impl AppController {
             false,
         );
         panel.setTitle(&NSString::from_str(
-            "ตั้งค่า DocChecker TH — หน่วยงาน บุคลากร โหมดตรวจ & AI API",
+            "ตั้งค่า DocChecker TH",
         ));
         panel.setHidesOnDeactivate(false);
         panel.setCanHide(false);
@@ -6062,7 +6139,7 @@ impl AppController {
         let mut ay = 4.0;
 
         let (ai_intro, ai_ih) = make_wrapping_label(
-            "เชื่อมต่อ AI API เพื่อช่วยตรวจความสละสลวย ภาษาราชการ/ภาษาธุรกิจ ความสมเหตุสมผล และเทียบข้ามเอกสารเชิงลึก\n(หากไม่มี API Key หรือปิดไว้ แอปจะทำงานออฟไลน์ด้วยระบบ Pure Rust 4 ชั้นตามปกติ 100%)",
+            "การตรวจออฟไลน์ทำงานบนเครื่องเสมอ เมื่อใช้ AI แอปจะส่งข้อความและข้อมูลอ้างอิงตามโหมดตรวจไปยังผู้ให้บริการที่เลือก เอกสารยาวจะส่งเฉพาะบางส่วน",
             11.5,
             false,
             &NSColor::secondaryLabelColor(),
@@ -6125,7 +6202,7 @@ impl AppController {
         ay += 38.0;
 
         let key_lbl = make_single_label(
-            "API Key (ซ่อนด้วย •••• และบันทึกเฉพาะบนเครื่องของคุณสิทธิ์ไฟล์ 0600 — ถ้าใช้ Ollama เว้นว่างได้)",
+            "API Key เก็บไว้ในไฟล์ตั้งค่าบนเครื่อง เว้นว่างได้เมื่อใช้ Ollama ในเครื่อง",
             11.0,
             false,
             &NSColor::secondaryLabelColor(),
@@ -6181,11 +6258,12 @@ impl AppController {
 
         // ปุ่มลัดเลือกโมเดล Gemini ยอดนิยม (ป้องกันการพิมพ์ชื่อโมเดลไม่ครบ เช่น "gemini")
         let presets = [
-            (1isize, "gemini-3.5-flash-lite (ฟรี)"),
-            (2isize, "gemini-3.1-flash-lite (เร็ว)"),
+            (1isize, "gemini-3.5-flash-lite"),
+            (2isize, "gemini-3.1-flash-lite"),
             (3isize, "gemini-helium"),
         ];
         let mut px = pad;
+        let mut ai_presets = Vec::new();
         for (ptag, plbl) in presets {
             let pbtn = make_chip_button(
                 plbl,
@@ -6201,6 +6279,7 @@ impl AppController {
             let pw = pbtn.frame().size.width;
             pbtn.setFrameOrigin(NSPoint::new(px, ay));
             ai_container.addSubview(&pbtn);
+            ai_presets.push(pbtn);
             px += pw + 6.0;
         }
         ay += 28.0;
@@ -6267,7 +6346,7 @@ impl AppController {
         ay += 54.0;
 
         let (ai_priv, ai_ph) = make_wrapping_label(
-            "ความปลอดภัย & สถาปัตยกรรม Hybrid:\n• Google Gemini เรียกผ่าน Interactions API พร้อม store: false เพื่อไม่เก็บบันทึกเอกสารบนเซิร์ฟเวอร์\n• การคำนวณเงิน ผลรวมตาราง อัตราค่าน้ำมัน/เบี้ยเลี้ยง และ Checksum บัตร ปชช. (Layer 3) คำนวณด้วย Pure Rust เสมอ ไม่ให้ AI เดาเลข\n• สำหรับ Ollama บนเครื่อง: เลือก Custom / Ollama แล้วใส่ Endpoint http://localhost:11434/v1/chat/completions (ไม่ต้องใส่ Key)",
+            "หากต้องการตรวจในเครื่องด้วย Ollama เลือก Custom / Ollama ใส่ชื่อโมเดลที่ติดตั้งและใช้ URL ต่อไปนี้\nhttp://localhost:11434/v1/chat/completions\nตรวจสอบคำแนะนำกับต้นฉบับก่อนแก้ไข โดยเฉพาะชื่อเฉพาะ ตัวเลข และศัพท์หน่วยงาน",
             10.8,
             false,
             &NSColor::secondaryLabelColor(),
@@ -6471,6 +6550,22 @@ impl AppController {
         set_layer_bg(&bot_sep, &p.hairline);
         root.addSubview(&bot_sep);
 
+        let menu_only_btn = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(MENU_ONLY_TITLE),
+                Some(self.as_target()),
+                Some(sel!(onToggleMenuOnly:)),
+                mtm,
+            )
+        };
+        menu_only_btn.setFrame(rect(pad, h - 40.0, 330.0, 26.0));
+        menu_only_btn.setState((NSApplication::sharedApplication(mtm).activationPolicy()
+            == NSApplicationActivationPolicy::Accessory) as isize);
+        menu_only_btn.setToolTip(Some(&NSString::from_str(
+            "ใช้ทันทีและจำค่านี้ไว้ เปิดหน้าต่างอีกครั้งได้จากไอคอนบนแถบเมนู",
+        )));
+        root.addSubview(&menu_only_btn);
+
         let cancel_btn = make_blank_button(
             self.as_target(),
             sel!(onCancelSettings:),
@@ -6487,7 +6582,23 @@ impl AppController {
         );
         root.addSubview(&save_btn);
 
-        panel.setContentView(Some(&root));
+        // Keep the Dock control and save action reachable on shorter displays.
+        let available = NSScreen::mainScreen(mtm)
+            .map(|screen| screen.visibleFrame().size.height - 54.0)
+            .unwrap_or(h);
+        if available < h {
+            let size = NSSize::new(w + 16.0, available.max(340.0));
+            panel.setContentSize(size);
+            let scroll = NSScrollView::initWithFrame(
+                mtm.alloc::<NSScrollView>(), rect(0.0, 0.0, size.width, size.height),
+            );
+            scroll.setHasVerticalScroller(true);
+            scroll.setAutohidesScrollers(true);
+            scroll.setDocumentView(Some(&root));
+            panel.setContentView(Some(&scroll));
+        } else {
+            panel.setContentView(Some(&root));
+        }
 
         SettingsWidgets {
             panel,
@@ -6510,6 +6621,7 @@ impl AppController {
             add_rule_btn,
             add_staff_btn,
             add_word_btn,
+            menu_only_btn,
             cancel_btn,
             save_btn,
             mode_gov_btn,
@@ -6542,6 +6654,7 @@ impl AppController {
             ai_prov_openai,
             ai_prov_claude,
             ai_prov_custom,
+            ai_presets,
             ai_provider_state: AiProvider::Gemini,
             ai_key_input,
             ai_model_input,
@@ -6812,14 +6925,29 @@ impl Drop for SyncResetGuard {
 // Entry Point (< 50ms Startup + Native Edit Shortcuts + Universal Multi-App)
 // ============================================================================
 
+const DOCK_MENU_TAG: isize = 590;
+const MENU_ONLY_TITLE: &str = "แสดงเฉพาะในแถบเมนู (ซ่อนจาก Dock)";
+
+fn set_dock_visibility(app: &NSApplication, show_dock: bool) -> bool {
+    let policy = if show_dock {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
+    app.activationPolicy() == policy || app.setActivationPolicy(policy)
+}
+
 pub fn run_app() {
     let mtm = MainThreadMarker::new().expect("DocChecker TH must run on the macOS main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    install_standard_edit_menu(&app, mtm);
+    let show_dock = NSUserDefaults::standardUserDefaults()
+        .boolForKey(&NSString::from_str(SHOW_DOCK_ICON));
+    set_dock_visibility(&app, show_dock);
 
     let engine = Arc::new(DocCheckerEngine::initialize_fast());
     let controller = AppController::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    install_standard_edit_menu(&app, &controller, mtm);
 
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -6859,8 +6987,10 @@ pub fn run_app() {
 
     if let Some(screen) = NSScreen::mainScreen(mtm) {
         let vf = screen.visibleFrame();
+        let height = PANEL_DEFAULT_H.min((vf.size.height - 24.0).max(520.0));
+        panel.setContentSize(NSSize::new(PANEL_DEFAULT_W, height));
         let x = vf.origin.x + vf.size.width - PANEL_DEFAULT_W - 14.0;
-        let y = vf.origin.y + vf.size.height - PANEL_DEFAULT_H - 12.0;
+        let y = vf.origin.y + vf.size.height - height - 12.0;
         panel.setFrameOrigin(NSPoint::new(x.max(vf.origin.x), y.max(vf.origin.y)));
     }
 
@@ -6884,7 +7014,7 @@ pub fn run_app() {
 
     let brand_icon = NSImageView::initWithFrame(
         mtm.alloc::<NSImageView>(),
-        rect(14.0, 12.0, 26.0, 26.0),
+        rect(14.0, 10.0, 30.0, 30.0),
     );
     let header_icon_data = NSData::with_bytes(HEADER_ICON_BYTES);
     if let Some(img) = NSImage::initWithData(mtm.alloc::<NSImage>(), &header_icon_data) {
@@ -6893,8 +7023,8 @@ pub fn run_app() {
     }
     header_bar.addSubview(&brand_icon);
 
-    let brand_title = make_single_label("DocChecker TH", 13.5, true, &NSColor::labelColor(), mtm);
-    brand_title.setFrame(rect(45.0, 16.0, 108.0, 18.0));
+    let brand_title = make_single_label("DocChecker TH", 15.0, true, &NSColor::labelColor(), mtm);
+    brand_title.setFrame(rect(49.0, 15.0, 124.0, 21.0));
     header_bar.addSubview(&brand_title);
 
     let format_badge = make_single_label("", 9.5, true, &NSColor::secondaryLabelColor(), mtm);
@@ -6967,7 +7097,7 @@ pub fn run_app() {
         rect(14.0, 60.0, 180.0, 33.0),
         mtm,
     );
-    if let Some(img) = sf_symbol_sized("sparkles", "ตรวจแอปที่เปิด", 12.5) {
+    if let Some(img) = sf_symbol_sized("doc.text.magnifyingglass", "ตรวจเอกสารที่เปิด", 13.0) {
         detect_btn.setImage(Some(&img));
         detect_btn.setImagePosition(NSCellImagePosition::ImageLeading);
         detect_btn.setImageHugsTitle(true);
@@ -7078,8 +7208,8 @@ pub fn run_app() {
     let freetext_card =
         FlippedView::new_with_frame(rect(14.0, 4.0, PANEL_DEFAULT_W - 28.0, 480.0), mtm);
     let (freetext_hint, _) = make_wrapping_label(
-        "วางหรือพิมพ์ข้อความจากแอปใดก็ได้ (Line, อีเมล, Google Docs/Sheets, เว็บ) แล้วกดตรวจทันที",
-        11.5,
+        ui_design::TEXT_HINT,
+        12.5,
         false,
         &NSColor::secondaryLabelColor(),
         PANEL_DEFAULT_W - 56.0,
@@ -7095,7 +7225,7 @@ pub fn run_app() {
     freetext_scroll.setAutohidesScrollers(true);
     freetext_scroll.setDrawsBackground(false);
     freetext_scroll.contentView().setDrawsBackground(false);
-    freetext_scroll.setBorderType(NSBorderType::BezelBorder);
+    freetext_scroll.setBorderType(NSBorderType::NoBorder);
 
     let freetext_view = NSTextView::initWithFrame(
         mtm.alloc::<NSTextView>(),
@@ -7105,7 +7235,7 @@ pub fn run_app() {
     freetext_view.setSelectable(true);
     freetext_view.setRichText(false);
     freetext_view.setDrawsBackground(false);
-    freetext_view.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    freetext_view.setFont(Some(&NSFont::systemFontOfSize(14.0)));
     freetext_view.setTextContainerInset(NSSize::new(6.0, 8.0));
     freetext_scroll.setDocumentView(Some(&freetext_view));
     freetext_card.addSubview(&freetext_scroll);
@@ -7181,12 +7311,12 @@ pub fn run_app() {
 
     let footer_dot = NSView::initWithFrame(mtm.alloc::<NSView>(), rect(14.0, 13.5, 7.0, 7.0));
     footer_dot.setWantsLayer(true);
-    set_layer_bg(&footer_dot, &rgb(0.60, 0.64, 0.70, 0.7));
+    set_layer_bg(&footer_dot, &rgb(0.06, 0.64, 0.46, 1.0));
     set_layer_radius(&footer_dot, 3.5);
     footer_bar.addSubview(&footer_dot);
 
     let footer_file = make_single_label(
-        "ลากไฟล์มาวาง (1 ไฟล์ หรือหลายไฟล์พร้อมกัน)",
+        "พร้อมตรวจออฟไลน์",
         11.0,
         true,
         &NSColor::labelColor(),
@@ -7195,7 +7325,7 @@ pub fn run_app() {
     footer_bar.addSubview(&footer_file);
 
     let footer_meta = make_single_label(
-        "4-Layer Engine",
+        &format!("DocChecker TH  {}", env!("CARGO_PKG_VERSION")),
         10.5,
         false,
         &NSColor::secondaryLabelColor(),
@@ -7230,6 +7360,7 @@ pub fn run_app() {
     let status_bar = NSStatusBar::systemStatusBar();
     let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
     if let Some(btn) = status_item.button(mtm) {
+        btn.setToolTip(Some(&NSString::from_str("DocChecker TH · คลิกเพื่อเปิดหรือซ่อน คลิกขวาเพื่อดูเมนู")));
         let icon_data = NSData::with_bytes(TRAY_ICON_BYTES);
         if let Some(img) = NSImage::initWithData(mtm.alloc::<NSImage>(), &icon_data) {
             img.setSize(NSSize::new(18.0, 18.0));
@@ -7379,8 +7510,26 @@ pub fn run_app() {
     app.run();
 }
 
-fn install_standard_edit_menu(app: &NSApplication, mtm: MainThreadMarker) {
+fn install_standard_edit_menu(app: &NSApplication, controller: &AppController, mtm: MainThreadMarker) {
     let main_menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("MainMenu"));
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("DocChecker TH"));
+    for (title, action, key) in [
+        ("ตั้งค่า…", sel!(onOpenSettings:), ","),
+        ("แสดง / ซ่อนหน้าต่าง", sel!(onMenuToggle:), ""),
+        ("ออกจาก DocChecker TH", sel!(onQuit:), "q"),
+    ] {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc::<NSMenuItem>(), &NSString::from_str(title),
+                Some(action), &NSString::from_str(key),
+            )
+        };
+        unsafe { item.setTarget(Some(controller.as_target())) };
+        app_menu.addItem(&item);
+    }
+    app_item.setSubmenu(Some(&app_menu));
+    main_menu.addItem(&app_item);
     let edit_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc::<NSMenuItem>(),
@@ -7419,93 +7568,11 @@ fn install_standard_edit_menu(app: &NSApplication, mtm: MainThreadMarker) {
 // Studio Minimalist Palette & Native Flat Controls
 // ============================================================================
 
-struct Palette {
-    window_bg: Retained<NSColor>,
-    header_bg: Retained<NSColor>,
-    footer_bg: Retained<NSColor>,
-    seg_track: Retained<NSColor>,
-    card_bg: Retained<NSColor>,
-    card_border: Retained<NSColor>,
-    hairline: Retained<NSColor>,
-    border_strong: Retained<NSColor>,
-    primary_btn_bg: Retained<NSColor>,
-    primary_btn_fg: Retained<NSColor>,
-    ink_primary: Retained<NSColor>,
-    ink_secondary: Retained<NSColor>,
-    ink_muted: Retained<NSColor>,
-    accent: Retained<NSColor>,
-    accent_soft: Retained<NSColor>,
-    danger: Retained<NSColor>,
-    danger_soft: Retained<NSColor>,
-    warning: Retained<NSColor>,
-    warn_soft: Retained<NSColor>,
-    ok_soft: Retained<NSColor>,
-    ok_border: Retained<NSColor>,
-    ok_ink: Retained<NSColor>,
-    ai_ink: Retained<NSColor>,
-    ai_soft: Retained<NSColor>,
-    ai_border: Retained<NSColor>,
-}
+type Palette = ui_design::Palette<Retained<NSColor>>;
 
 impl Palette {
     fn for_mode(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                window_bg: rgb(0.095, 0.10, 0.115, 1.0),
-                header_bg: rgb(0.118, 0.123, 0.14, 1.0),
-                footer_bg: rgb(0.115, 0.12, 0.135, 1.0),
-                seg_track: rgb(0.15, 0.155, 0.175, 1.0),
-                card_bg: rgb(0.14, 0.146, 0.165, 1.0),
-                card_border: rgb(1.0, 1.0, 1.0, 0.085),
-                hairline: rgb(1.0, 1.0, 1.0, 0.075),
-                border_strong: rgb(1.0, 1.0, 1.0, 0.20),
-                primary_btn_bg: rgb(0.95, 0.96, 0.98, 1.0),
-                primary_btn_fg: rgb(0.08, 0.09, 0.12, 1.0),
-                ink_primary: rgb(0.95, 0.96, 0.98, 1.0),
-                ink_secondary: rgb(0.67, 0.70, 0.75, 1.0),
-                ink_muted: rgb(0.50, 0.54, 0.60, 1.0),
-                accent: rgb(0.38, 0.65, 1.0, 1.0),
-                accent_soft: rgb(0.23, 0.51, 0.96, 0.16),
-                danger: rgb(0.97, 0.44, 0.44, 1.0),
-                danger_soft: rgb(0.94, 0.27, 0.27, 0.15),
-                warning: rgb(0.98, 0.75, 0.15, 1.0),
-                warn_soft: rgb(0.96, 0.62, 0.04, 0.16),
-                ok_soft: rgb(0.06, 0.72, 0.50, 0.15),
-                ok_border: rgb(0.06, 0.72, 0.50, 0.30),
-                ok_ink: rgb(0.43, 0.90, 0.72, 1.0),
-                ai_ink: rgb(0.62, 0.58, 1.0, 1.0),
-                ai_soft: rgb(0.45, 0.38, 0.96, 0.17),
-                ai_border: rgb(0.56, 0.50, 0.98, 0.38),
-            }
-        } else {
-            Self {
-                window_bg: rgb(0.98, 0.98, 0.985, 1.0),
-                header_bg: rgb(1.0, 1.0, 1.0, 1.0),
-                footer_bg: rgb(1.0, 1.0, 1.0, 1.0),
-                seg_track: rgb(0.93, 0.935, 0.945, 1.0),
-                card_bg: rgb(1.0, 1.0, 1.0, 1.0),
-                card_border: rgb(0.90, 0.91, 0.928, 1.0),
-                hairline: rgb(0.93, 0.938, 0.952, 1.0),
-                border_strong: rgb(0.81, 0.83, 0.87, 1.0),
-                primary_btn_bg: rgb(0.08, 0.10, 0.15, 1.0),
-                primary_btn_fg: rgb(1.0, 1.0, 1.0, 1.0),
-                ink_primary: rgb(0.07, 0.09, 0.14, 1.0),
-                ink_secondary: rgb(0.32, 0.36, 0.42, 1.0),
-                ink_muted: rgb(0.54, 0.58, 0.64, 1.0),
-                accent: rgb(0.145, 0.388, 0.922, 1.0),
-                accent_soft: rgb(0.145, 0.388, 0.922, 0.10),
-                danger: rgb(0.75, 0.13, 0.16, 1.0),
-                danger_soft: rgb(0.95, 0.18, 0.22, 0.10),
-                warning: rgb(0.78, 0.44, 0.02, 1.0),
-                warn_soft: rgb(0.96, 0.62, 0.04, 0.12),
-                ok_soft: rgb(0.925, 0.988, 0.957, 1.0),
-                ok_border: rgb(0.68, 0.92, 0.81, 1.0),
-                ok_ink: rgb(0.02, 0.47, 0.34, 1.0),
-                ai_ink: rgb(0.34, 0.27, 0.88, 1.0),
-                ai_soft: rgb(0.945, 0.938, 1.0, 1.0),
-                ai_border: rgb(0.75, 0.72, 0.97, 1.0),
-            }
-        }
+        Self::new(is_dark, |r, g, b, a| rgb(r.into(), g.into(), b.into(), a.into()))
     }
 }
 
@@ -7657,7 +7724,14 @@ fn build_tray_menu(controller: &AppController, mtm: MainThreadMarker) -> Retaine
     add_item("โหมด: เอกสารหน่วยงานอื่น (ระบบเสียงข้างมาก)", sel!(onSelectModeExternal:));
     add_item("โหมด: เอกสารทั่วไป (ธุรกิจ / บทความ / Excel)", sel!(onSelectModeGeneral:));
     add_item("เปิดตั้งค่าสิทธิ์ Accessibility (กระโดดหน้า PDF)...", sel!(onOpenAccessibility:));
-    add_item("ตั้งค่าหน่วยงาน บุคลากร & AI API...", sel!(onOpenSettings:));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item("ตั้งค่า DocChecker TH…", sel!(onOpenSettings:));
+    add_item(MENU_ONLY_TITLE, sel!(onToggleMenuOnly:));
+    if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
+        item.setTag(DOCK_MENU_TAG);
+        item.setState((NSApplication::sharedApplication(mtm).activationPolicy()
+            == NSApplicationActivationPolicy::Accessory) as isize);
+    }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item("ออกจาก DocChecker TH", sel!(onQuit:));
 
@@ -7690,30 +7764,44 @@ fn build_empty_state_card(
     } else {
         let iv = NSImageView::initWithFrame(
             mtm.alloc::<NSImageView>(),
-            rect((width - 42.0) / 2.0, 20.0, 42.0, 42.0),
+            rect((width - 54.0) / 2.0, 24.0, 54.0, 54.0),
         );
-        let data = NSData::with_bytes(HEADER_ICON_BYTES);
-        if let Some(img) = NSImage::initWithData(mtm.alloc::<NSImage>(), &data) {
+        if let Some(img) = sf_symbol_sized("doc.text.magnifyingglass", title, 33.0) {
             iv.setImage(Some(&img));
-            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            iv.setContentTintColor(Some(&palette.accent));
         }
+        set_layer_bg(&iv, &palette.accent_soft);
+        set_layer_radius(&iv, 15.0);
         card.addSubview(&iv);
     }
 
     let inner_w = width - 36.0;
-    let (t_lbl, th) = make_wrapping_label(title, 13.5, true, &palette.ink_primary, inner_w, mtm);
+    let top = if is_clean { 66.0 } else { 90.0 };
+    let title_size = if is_clean { 14.0 } else { 17.0 };
+    let (t_lbl, th) = make_wrapping_label(title, title_size, true, &palette.ink_primary, inner_w, mtm);
     t_lbl.setAlignment(NSTextAlignment::Center);
-    t_lbl.setFrame(rect(18.0, 70.0, inner_w, th));
+    t_lbl.setFrame(rect(18.0, top, inner_w, th));
     card.addSubview(&t_lbl);
 
     let (s_lbl, sh) =
-        make_wrapping_label(subtitle, 11.5, false, &palette.ink_secondary, inner_w, mtm);
+        make_wrapping_label(subtitle, 13.0, false, &palette.ink_secondary, inner_w, mtm);
     s_lbl.setAlignment(NSTextAlignment::Center);
-    s_lbl.setFrame(rect(18.0, 70.0 + th + 6.0, inner_w, sh));
+    s_lbl.setFrame(rect(18.0, top + th + 6.0, inner_w, sh));
     card.addSubview(&s_lbl);
 
-    card.setFrameSize(NSSize::new(width, 70.0 + th + 6.0 + sh + 24.0));
+    card.setFrameSize(NSSize::new(width, top + th + 6.0 + sh + 20.0));
     card
+}
+
+fn position_format_badge(ui: &UiInternals) {
+    let badge = &ui.format_badge;
+    if badge.stringValue().length() == 0 {
+        return;
+    }
+    badge.sizeToFit();
+    let w = (badge.frame().size.width + 6.0).max(40.0);
+    badge.setFrame(rect(174.0, 16.0, w, 18.0));
+    badge.setHidden(180.0 + w > ui.pin_btn.frame().origin.x);
 }
 
 fn make_input_field(

@@ -11,11 +11,13 @@
 
 use crate::consistency::MasterProfile;
 use crate::docx_parser::{DocumentBlock, SectionType};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 use strsim::{jaro_winkler, levenshtein, normalized_levenshtein};
 use thiserror::Error;
 
@@ -66,6 +68,7 @@ pub enum SpellCheckError {
 
 /// ศัพท์ราชการ ศัพท์การศึกษา และศัพท์ดิจิทัลที่ใช้ประจำในหน่วยงานรัฐ
 const OFFICIAL_THAI_SUPPLEMENT: &[&str] = &[
+    "คล้องคอ", "สารบันเทิง", "สวัสดีค่ะ", "ขอบคุณค่ะ", "ขอบคุณครับ",
     "สกร", "กศน", "สพฐ", "สพป", "สพม", "อบต", "อบจ", "อปท", "ครม", "สตง", "ปปช", "กพ", "กคศ",
     "ดิจิทัล", "แพลตฟอร์ม", "แอปพลิเคชัน", "อินโฟกราฟิก", "อินเทอร์เน็ต", "ออนไลน์", "ออฟไลน์",
     "อีเมล", "เว็บไซต์", "ซอฟต์แวร์", "ฮาร์ดแวร์", "อัปเดต", "อัปโหลด", "ดาวน์โหลด",
@@ -147,6 +150,64 @@ const DICT_NOISE_EXCLUSIONS: &[&str] = &[
 /// รายการคำที่มักเขียนผิดในงานราชการ (คำผิด, คำที่ถูกต้องตามราชบัณฑิตยสภา)
 const COMMON_OFFICIAL_TYPOS: &[(&str, &str)] = &[
     ("อนุญาติ", "อนุญาต"),
+    ("อนุญาต์", "อนุญาต"),
+    ("อนุญาตุ", "อนุญาต"),
+    ("อนุมัต", "อนุมัติ"),
+    ("อนุมัตื", "อนุมัติ"),
+    ("คำนวน", "คำนวณ"),
+    ("สถาณที่", "สถานที่"),
+    ("สถาณศึกษา", "สถานศึกษา"),
+    ("สถาณการณ์", "สถานการณ์"),
+    ("สถาณะ", "สถานะ"),
+    ("สำนังงาน", "สำนักงาน"),
+    ("รายละเอีดย", "รายละเอียด"),
+    ("รายระเอียด", "รายละเอียด"),
+    ("ทะเบีบน", "ทะเบียน"),
+    ("ทะเบียร", "ทะเบียน"),
+    ("ประชาสัมพันธุ์", "ประชาสัมพันธ์"),
+    ("ประชาสัมพันธ", "ประชาสัมพันธ์"),
+    ("ประชาสัมพัน", "ประชาสัมพันธ์"),
+    ("จุดประสงค", "จุดประสงค์"),
+    ("จุดประสง", "จุดประสงค์"),
+    ("ประโยช์น", "ประโยชน์"),
+    ("ประสิทภาพ", "ประสิทธิภาพ"),
+    ("ประสิทธิ์ผล", "ประสิทธิผล"),
+    ("ลายเซ็นต์", "ลายเซ็น"),
+    ("หลักเกณท์", "หลักเกณฑ์"),
+    ("หลักสูตร์", "หลักสูตร"),
+    ("เพิมเติม", "เพิ่มเติม"),
+    ("แก้ใข", "แก้ไข"),
+    ("ประมวณผล", "ประมวลผล"),
+    ("บันทืก", "บันทึก"),
+    ("บันทีก", "บันทึก"),
+    ("ถุกต้อง", "ถูกต้อง"),
+    ("พัฒณา", "พัฒนา"),
+    ("สือสาร", "สื่อสาร"),
+    ("ระหวาง", "ระหว่าง"),
+    ("สาธารณะประโยชน์", "สาธารณประโยชน์"),
+    ("สาธารณูประโภค", "สาธารณูปโภค"),
+    ("อุปสรรค์", "อุปสรรค"),
+    ("กระเพรา", "กะเพรา"),
+    ("กระทัดรัด", "กะทัดรัด"),
+    ("กระพริบ", "กะพริบ"),
+    ("สเน่ห์", "เสน่ห์"),
+    ("ทะเลสาป", "ทะเลสาบ"),
+    ("สาธารณะชน", "สาธารณชน"),
+    ("ฝรั่งเศษ", "ฝรั่งเศส"),
+    ("พฤษจิกายน", "พฤศจิกายน"),
+    ("พฤศภาคม", "พฤษภาคม"),
+    ("กุมภาพันธุ์", "กุมภาพันธ์"),
+    ("พุธศักราช", "พุทธศักราช"),
+    ("อัปเดท", "อัปเดต"),
+    ("ดาวโหลด", "ดาวน์โหลด"),
+    ("เว็ปไซต์", "เว็บไซต์"),
+    ("เว็บไซด์", "เว็บไซต์"),
+    ("เวปไซต์", "เว็บไซต์"),
+    ("เว็บไซท์", "เว็บไซต์"),
+    ("เว็ปไซด์", "เว็บไซต์"),
+    ("อีเมลล์", "อีเมล"),
+    ("ซอฟแวร์", "ซอฟต์แวร์"),
+    ("ซอฟท์แวร์", "ซอฟต์แวร์"),
     ("อณุญาต", "อนุญาต"),
     ("บุคคลากร", "บุคลากร"),
     ("บุคลลากร", "บุคลากร"),
@@ -175,16 +236,20 @@ const COMMON_OFFICIAL_TYPOS: &[(&str, &str)] = &[
     ("คลินิค", "คลินิก"),
     ("เทคนิก", "เทคนิค"),
     ("เปอร์เซนต์", "เปอร์เซ็นต์"),
+    ("เปอร์เซ็นต", "เปอร์เซ็นต์"),
     ("เปอร์เซ็น", "เปอร์เซ็นต์"),
     ("ประสพการณ์", "ประสบการณ์"),
     ("ประสปการณ์", "ประสบการณ์"),
+    ("วัตถุประสงค", "วัตถุประสงค์"),
     ("วัตถุประสง", "วัตถุประสงค์"),
     ("โคลงการ", "โครงการ"),
     ("โครการ", "โครงการ"),
     ("พิจรณา", "พิจารณา"),
     ("พิจราณา", "พิจารณา"),
+    ("อนุเคราะห", "อนุเคราะห์"),
     ("อนุเคราะ", "อนุเคราะห์"),
     ("งบดุลย์", "งบดุล"),
+    ("วิสัยทัศน", "วิสัยทัศน์"),
     ("วิสัยทัศ", "วิสัยทัศน์"),
     ("นวัตรกรรม", "นวัตกรรม"),
     ("ยุทธศาตร์", "ยุทธศาสตร์"),
@@ -232,6 +297,47 @@ const COMMON_OFFICIAL_TYPOS: &[(&str, &str)] = &[
     ("คณะกรมการ", "คณะกรรมการ"),
     ("เด็กนอกระแบบ", "เด็กนอกระบบ"),
     ("สถานศึกษ", "สถานศึกษา"),
+];
+
+// ตรวจวลีทั้งชุดเพื่อรักษาบริบท เช่น “ไหมค่ะ” อาจเป็นส่วนหนึ่งของ “ผ้าไหมค่ะ”
+const CONTEXT_TYPOS: &[(&str, &str)] = &[
+    ("ขอความรวมมือ", "ขอความร่วมมือ"),
+    ("ขอความอนุเคราห์", "ขอความอนุเคราะห์"),
+    ("ขอแสดงความนับถึอ", "ขอแสดงความนับถือ"),
+    ("จึงเรียนมาเพือ", "จึงเรียนมาเพื่อ"),
+    ("จึงเรียนมาเพื่อโปรดซาบ", "จึงเรียนมาเพื่อโปรดทราบ"),
+    ("เพื่อโปรดพิจารนา", "เพื่อโปรดพิจารณา"),
+    ("ค่าไช้จ่าย", "ค่าใช้จ่าย"),
+    ("ไช้บริการ", "ใช้บริการ"),
+    ("ไช้งาน", "ใช้งาน"),
+    ("ใด้รับ", "ได้รับ"),
+    ("ใด้แก่", "ได้แก่"),
+    ("ดำเนินกาน", "ดำเนินการ"),
+    ("สำเนาถูกตัอง", "สำเนาถูกต้อง"),
+    ("ลงลายมือชื้อ", "ลงลายมือชื่อ"),
+    ("สัญญาซื้อข่าย", "สัญญาซื้อขาย"),
+    ("แสดงความคิดเห้น", "แสดงความคิดเห็น"),
+    ("ขออภัยในความไม่สดวก", "ขออภัยในความไม่สะดวก"),
+    ("ขอบคุน", "ขอบคุณ"),
+    ("สวัสดีคะ", "สวัสดีค่ะ"),
+    ("ขอบคุณคะ", "ขอบคุณค่ะ"),
+    ("ขอโทษคะ", "ขอโทษค่ะ"),
+    ("ขอบคุณนะค่ะ", "ขอบคุณนะคะ"),
+    ("ขอโทษนะค่ะ", "ขอโทษนะคะ"),
+    ("ด้วยนะค่ะ", "ด้วยนะคะ"),
+    ("ได้นะค่ะ", "ได้นะคะ"),
+    ("แล้วนะค่ะ", "แล้วนะคะ"),
+    ("ได้ไหมค่ะ", "ได้ไหมคะ"),
+    ("ใช่ไหมค่ะ", "ใช่ไหมคะ"),
+    ("หรือไม่ค่ะ", "หรือไม่คะ"),
+    ("หรือเปล่าค่ะ", "หรือเปล่าคะ"),
+    ("นะค่ะ", "นะคะ"),
+    ("ไหมค่ะ", "ไหมคะ"),
+    ("หรือปล่าว", "หรือเปล่า"),
+    ("ไปใหน", "ไปไหน"),
+    ("ที่ใหน", "ที่ไหน"),
+    ("เมื่อใหร่", "เมื่อไหร่"),
+    ("ทำมัย", "ทำไม"),
 ];
 
 #[derive(Debug, Clone)]
@@ -465,10 +571,20 @@ impl ThaiSpellChecker {
     /// แนะนำคำที่ใกล้เคียง 3–5 อันดับอย่างรวดเร็วด้วย `u64` Consonant Bitmask Prefilter + `strsim`
     pub fn suggest(&self, word: &str, max_results: usize) -> Vec<String> {
         let target_len = word.chars().count();
-        if target_len < 2 {
+        if target_len < 2 || max_results == 0 {
             return Vec::new();
         }
 
+        // ให้ API แนะนำคำเดียวกับผลตรวจในเอกสารเมื่อทราบรูปที่ถูกต้องแน่นอน
+        if !self.custom_words.contains(word) {
+            if let Some(&(_, correct)) = CONTEXT_TYPOS
+                .iter()
+                .chain(COMMON_OFFICIAL_TYPOS)
+                .find(|&&(wrong, _)| wrong == word)
+            {
+                return vec![correct.to_owned()];
+            }
+        }
         let target_mask = thai_consonant_mask(word);
         let first_char = word.chars().next().unwrap_or('\0');
         let min_len = target_len.saturating_sub(2).max(2);
@@ -538,27 +654,16 @@ impl ThaiSpellChecker {
     ) -> SpellCheckReport {
         let extra_allowed = build_profile_allowed_words(profile);
         let mut issues: Vec<SpellingIssue> = Vec::new();
-        let mut seen_per_block: HashSet<(usize, String)> = HashSet::new();
         let mut suggestion_cache: HashMap<String, Vec<String>> = HashMap::new();
         let mut compound_cache: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen_counts = HashMap::new();
 
-        for block in blocks {
-            // ชั้นที่ 1: ความผิดปกติของ Unicode ภาษาไทย (เเ, ํ+า, สระ/วรรณยุกต์ซ้อน/สลับลำดับ)
-            let mut covered_spans = self.check_unicode_anomalies(
-                block,
-                &extra_allowed,
-                &mut issues,
-                &mut seen_per_block,
-            );
-
-            // ชั้นที่ 2: คำที่มักเขียนผิดในงานราชการ (คำแก้ชัดเจน ไม่ปนคำแปลกปลอม)
-            let typo_spans = self.check_common_official_typos(
-                block,
-                &extra_allowed,
-                &mut issues,
-                &mut seen_per_block,
-            );
-            covered_spans.extend(typo_spans);
+        for (index, block) in blocks.iter().enumerate() {
+            let mut found = BTreeMap::new();
+            let mut covered_spans =
+                protected_spans(&block.text, &self.custom_words, &extra_allowed);
+            self.check_unicode_anomalies(block, &extra_allowed, &mut covered_spans, &mut found);
+            self.check_common_official_typos(block, &mut covered_spans, &mut found);
 
             // ชั้นที่ 3: ตัดคำด้วย TCC-Aware DP + Doubled-Char Collapse + Orphan-Window + Real-Word Compound Engine
             self.check_unknown_tokens(
@@ -567,13 +672,33 @@ impl ThaiSpellChecker {
                 &covered_spans,
                 &mut suggestion_cache,
                 &mut compound_cache,
-                &mut issues,
-                &mut seen_per_block,
+                &mut found,
             );
-        }
 
-        // คำนวณลำดับการปรากฏ (1-based) ใน Story เดียวกันสำหรับแต่ละคำผิด
-        populate_spelling_occurrence_indices(blocks, &mut issues);
+            // Word นับทุก match แม้ตำแหน่งก่อนหน้าอยู่ในคำถูก ชื่อเฉพาะ หรือ URL
+            // อ่านแต่ละช่วงครั้งเดียวต่อคำ และแยกลำดับหัว/ท้ายกระดาษออกจากเนื้อหา
+            for (start, mut issue) in found {
+                let story = match issue.section_type {
+                    SectionType::Body | SectionType::Table => 0,
+                    SectionType::Header => 1,
+                    SectionType::Footer => 2,
+                };
+                let (last_block, offset, count) = seen_counts
+                    .entry((story, issue.word.clone()))
+                    .or_insert((0usize, 0usize, 0usize));
+                for prior in &blocks[*last_block..index] {
+                    if same_word_story(issue.section_type, prior.section_type) {
+                        *count += prior.text[*offset..].matches(&issue.word).count();
+                    }
+                    *offset = 0;
+                }
+                *count += block.text[*offset..start].matches(&issue.word).count() + 1;
+                *last_block = index;
+                *offset = start + issue.word.len();
+                issue.occurrence_index = *count;
+                issues.push(issue);
+            }
+        }
 
         for (i, issue) in issues.iter_mut().enumerate() {
             issue.id = format!("SPELL-{:03}", i + 1);
@@ -589,310 +714,116 @@ impl ThaiSpellChecker {
         &self,
         block: &DocumentBlock,
         extra_allowed: &HashSet<String>,
-        issues: &mut Vec<SpellingIssue>,
-        seen: &mut HashSet<(usize, String)>,
-    ) -> Vec<(usize, usize)> {
-        let text = block.text.as_str();
-        let mut covered_spans = Vec::new();
-
-        for (run_start, run) in thai_runs(text) {
-            // 1.1 `เเ` แทน `แ` — แยกเฉพาะคำที่มี `เเ` ไม่คุมประโยคยาวทั้งรัน และกันไม่ให้ UnknownWord รายงานซ้ำ
-            let mut cursor = 0usize;
-            while let Some(rel_off) = run[cursor..].find("เเ") {
-                let rel_pos = cursor + rel_off;
-                cursor = rel_pos + "เเ".len();
-                let (word_slice, word_abs_start, fixed) = self.extract_localized_anomaly_word(
-                    run,
-                    run_start,
-                    rel_pos,
-                    "เเ",
-                    "แ",
-                    extra_allowed,
+        covered: &mut Vec<(usize, usize)>,
+        found: &mut BTreeMap<usize, SpellingIssue>,
+    ) {
+        for (base, run) in thai_runs(&block.text) {
+            // ซ่อมสระทุกตำแหน่งก่อนตัดคำครั้งเดียว แล้วจับคู่ช่วงกลับไปที่ข้อความเดิม
+            // ใช้ขอบเขต UTF-8 ของต้นฉบับ แม้รูปที่ซ่อมแล้วสั้นลงหรือสลับลำดับ
+            let Some((fixed, boundaries)) = repaired_thai_run(run) else {
+                continue;
+            };
+            let mut i = 0;
+            for (correct, _) in self.segment_thai_dp(&fixed, extra_allowed) {
+                let start = base + boundaries[i];
+                i += correct.chars().count();
+                let end = base + boundaries[i];
+                let word = &block.text[start..end];
+                if word == correct || covered.iter().any(|&(a, b)| start < b && end > a) {
+                    continue;
+                }
+                covered.push((start, end));
+                let reason = if word.contains("เเ") {
+                    "พิมพ์สระเอซ้ำ (เเ) แทนสระแอ (แ)"
+                } else if word.contains('ํ') {
+                    "รวมสระอำที่แยกอักขระ และจัดลำดับวรรณยุกต์"
+                } else {
+                    "ตรวจพบสระหรือวรรณยุกต์ซ้ำหรือผิดลำดับ"
+                };
+                found.insert(
+                    start,
+                    SpellingIssue {
+                        id: String::new(),
+                        kind: SpellErrorKind::UnicodeAnomaly,
+                        word: word.to_owned(),
+                        context_snippet: snippet_around(&block.text, start, end, 26),
+                        suggestions: vec![correct],
+                        reason: reason.to_owned(),
+                        block_index: block.index,
+                        section_type: block.section_type,
+                        occurrence_index: 1,
+                        source_part: block.source_part.clone(),
+                    },
                 );
-                let word_abs_end = word_abs_start + word_slice.len();
-                covered_spans.push((word_abs_start, word_abs_end));
-                if seen.insert((block.index, word_slice.clone())) {
-                    issues.push(SpellingIssue {
-                        id: String::new(),
-                        kind: SpellErrorKind::UnicodeAnomaly,
-                        word: word_slice,
-                        context_snippet: snippet_around(
-                            text,
-                            word_abs_start,
-                            word_abs_end,
-                            26,
-                        ),
-                        suggestions: vec![fixed],
-                        reason: "พิมพ์สระเอซ้ำ (เเ) แทนสระแอ (แ)".to_string(),
-                        block_index: block.index,
-                        section_type: block.section_type,
-                        occurrence_index: 1,
-                        source_part: block.source_part.clone(),
-                    });
-                }
-            }
-
-            // 1.2 `ํ` + `า` แทนสระ `ำ` (พบบ่อยเมื่อคัดลอกจาก PDF บน macOS)
-            let mut am_cursor = 0usize;
-            while let Some(rel_off) = run[am_cursor..].find("\u{0E4D}\u{0E32}") {
-                let rel_pos = am_cursor + rel_off;
-                am_cursor = rel_pos + "\u{0E4D}\u{0E32}".len();
-                let (word_slice, word_abs_start, fixed) = self.extract_localized_anomaly_word(
-                    run,
-                    run_start,
-                    rel_pos,
-                    "\u{0E4D}\u{0E32}",
-                    "ำ",
-                    extra_allowed,
-                );
-                let word_abs_end = word_abs_start + word_slice.len();
-                covered_spans.push((word_abs_start, word_abs_end));
-                if seen.insert((block.index, word_slice.clone())) {
-                    issues.push(SpellingIssue {
-                        id: String::new(),
-                        kind: SpellErrorKind::UnicodeAnomaly,
-                        word: word_slice,
-                        context_snippet: snippet_around(
-                            text,
-                            word_abs_start,
-                            word_abs_end,
-                            26,
-                        ),
-                        suggestions: vec![fixed],
-                        reason: "พบสระอำแยกอักขระ (นิคหิต + สระอา) ควรรวมเป็นสระ ำ".to_string(),
-                        block_index: block.index,
-                        section_type: block.section_type,
-                        occurrence_index: 1,
-                        source_part: block.source_part.clone(),
-                    });
-                }
-            }
-
-            // 1.25 สระเดี่ยวพิมพ์ซ้ำติดกันซึ่งไม่มีในภาษาไทย (เช่น าา, ะะ, ำำ, โโ, ไไ, ใใ, แแ)
-            const DOUBLED_VOWELS: &[(&str, &str, &str)] = &[
-                ("าา", "า", "พิมพ์สระอาซ้ำ (าา)"),
-                ("ะะ", "ะ", "พิมพ์สระอะซ้ำ (ะะ)"),
-                ("ำำ", "ำ", "พิมพ์สระอำซ้ำ (ำำ)"),
-                ("แแ", "แ", "พิมพ์สระแอซ้ำ (แแ)"),
-                ("โโ", "โ", "พิมพ์สระโอซ้ำ (โโ)"),
-                ("ไไ", "ไ", "พิมพ์สระไอซ้ำ (ไไ)"),
-                ("ใใ", "ใ", "พิมพ์สระใอซ้ำ (ใใ)"),
-            ];
-            for &(bad_v, good_v, v_reason) in DOUBLED_VOWELS {
-                let mut v_cursor = 0usize;
-                while let Some(rel_off) = run[v_cursor..].find(bad_v) {
-                    let rel_pos = v_cursor + rel_off;
-                    v_cursor = rel_pos + bad_v.len();
-                    let (word_slice, word_abs_start, fixed) = self.extract_localized_anomaly_word(
-                        run,
-                        run_start,
-                        rel_pos,
-                        bad_v,
-                        good_v,
-                        extra_allowed,
-                    );
-                    let word_abs_end = word_abs_start + word_slice.len();
-                    covered_spans.push((word_abs_start, word_abs_end));
-                    if seen.insert((block.index, word_slice.clone())) {
-                        issues.push(SpellingIssue {
-                            id: String::new(),
-                            kind: SpellErrorKind::UnicodeAnomaly,
-                            word: word_slice,
-                            context_snippet: snippet_around(
-                                text,
-                                word_abs_start,
-                                word_abs_end,
-                                26,
-                            ),
-                            suggestions: vec![fixed],
-                            reason: v_reason.to_string(),
-                            block_index: block.index,
-                            section_type: block.section_type,
-                            occurrence_index: 1,
-                            source_part: block.source_part.clone(),
-                        });
-                    }
-                }
-            }
-
-            // 1.3 สระ/วรรณยุกต์ซ้อน หรือพิมพ์วรรณยุกต์ก่อนสระ
-            if let Some((reason, orig_word, fixed_word, rel_start)) =
-                detect_localized_combining_anomaly(run)
-            {
-                let abs_start = run_start + rel_start;
-                let abs_end = abs_start + orig_word.len();
-                covered_spans.push((abs_start, abs_end));
-                if seen.insert((block.index, orig_word.clone())) {
-                    issues.push(SpellingIssue {
-                        id: String::new(),
-                        kind: SpellErrorKind::UnicodeAnomaly,
-                        word: orig_word.clone(),
-                        context_snippet: snippet_around(
-                            text,
-                            abs_start,
-                            abs_end,
-                            26,
-                        ),
-                        suggestions: vec![fixed_word],
-                        reason,
-                        block_index: block.index,
-                        section_type: block.section_type,
-                        occurrence_index: 1,
-                        source_part: block.source_part.clone(),
-                    });
-                }
             }
         }
-
-        covered_spans
-    }
-
-    /// แยกเฉพาะคำสั้นที่บรรจุความผิดปกติ Unicode (`เเ`, `ํ+า`, สระซ้ำ) เพื่อไม่ให้การ์ดและคำสั่ง Word คุมทั้งประโยค
-    fn extract_localized_anomaly_word(
-        &self,
-        run: &str,
-        run_start: usize,
-        anomaly_rel_byte: usize,
-        bad_seq: &str,
-        good_seq: &str,
-        extra_allowed: &HashSet<String>,
-    ) -> (String, usize, String) {
-        // แทนที่เฉพาะตำแหน่ง anomaly_rel_byte เพียงจุดเดียว เพื่อให้ mapping byte แม่นยำแม้มีอักขระเดียวกันซ้ำในคำก่อนหน้า (เช่น การพัฒนาา)
-        let mut fixed_run = String::with_capacity(run.len());
-        fixed_run.push_str(&run[..anomaly_rel_byte]);
-        fixed_run.push_str(good_seq);
-        fixed_run.push_str(&run[anomaly_rel_byte + bad_seq.len()..]);
-
-        let segments = self.segment_thai_dp(&fixed_run, extra_allowed);
-        let target_fixed_byte = anomaly_rel_byte;
-        let len_diff = bad_seq.len() as isize - good_seq.len() as isize;
-
-        let mut cursor_fixed = 0usize;
-        for (seg, _) in segments {
-            let seg_end = cursor_fixed + seg.len();
-            if target_fixed_byte >= cursor_fixed && target_fixed_byte < seg_end {
-                let orig_start = cursor_fixed;
-                let orig_end = (seg_end as isize + len_diff) as usize;
-                if orig_start < orig_end
-                    && orig_end <= run.len()
-                    && run.is_char_boundary(orig_start)
-                    && run.is_char_boundary(orig_end)
-                {
-                    let bad_word = run[orig_start..orig_end].to_string();
-                    if bad_word != seg {
-                        return (bad_word, run_start + orig_start, seg);
-                    }
-                }
-            }
-            cursor_fixed = seg_end;
-        }
-
-        // Fallback: ตัดหน้าต่างสั้นรอบจุดผิด (สูงสุด ~10 ตัวอักษร) โดยห้ามเริ่มต้นด้วยสระ/วรรณยุกต์ลอย!
-        let mut start_b = run[..anomaly_rel_byte]
-            .char_indices()
-            .rev()
-            .nth(3)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        while start_b > 0 {
-            if let Some(ch) = run[start_b..].chars().next() {
-                if is_thai_combining_mark(ch) {
-                    if let Some((prev_i, _)) = run[..start_b].char_indices().next_back() {
-                        start_b = prev_i;
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        let after = anomaly_rel_byte + bad_seq.len();
-        let end_b = run[after..]
-            .char_indices()
-            .nth(6)
-            .map(|(o, _)| after + o)
-            .unwrap_or(run.len());
-        let slice = &run[start_b..end_b];
-        (
-            slice.to_string(),
-            run_start + start_b,
-            slice.replacen(bad_seq, good_seq, 1),
-        )
     }
 
     fn check_common_official_typos(
         &self,
         block: &DocumentBlock,
-        extra_allowed: &HashSet<String>,
-        issues: &mut Vec<SpellingIssue>,
-        seen: &mut HashSet<(usize, String)>,
-    ) -> Vec<(usize, usize)> {
+        covered: &mut Vec<(usize, usize)>,
+        found: &mut BTreeMap<usize, SpellingIssue>,
+    ) {
         let text = block.text.as_str();
-        let mut covered_spans = Vec::new();
-
-        for &(wrong, correct) in COMMON_OFFICIAL_TYPOS {
-            if wrong == correct
-                || self.custom_words.contains(wrong)
-                || extra_allowed.contains(wrong)
-            {
-                continue;
-            }
-            let mut search_from = 0usize;
-            while let Some(rel) = text[search_from..].find(wrong) {
-                let pos = search_from + rel;
+        for &(wrong, correct) in CONTEXT_TYPOS.iter().chain(COMMON_OFFICIAL_TYPOS) {
+            for (pos, _) in text.match_indices(wrong) {
                 let end = pos + wrong.len();
-                search_from = end;
-
-                // ป้องกัน False Positive กรณี `wrong` เป็น Prefix ของ `correct` (เช่น วัตถุประสง ใน วัตถุประสงค์)
-                if correct.starts_with(wrong) && text[pos..].starts_with(correct) {
-                    continue;
-                }
-                // ป้องกัน False Positive กรณี `wrong` เป็น Suffix ของ `correct` (เช่น ลักปรัชญา ใน หลักปรัชญา)
-                if correct.ends_with(wrong) && correct.len() > wrong.len() {
-                    let req_prefix = &correct[..correct.len() - wrong.len()];
-                    if pos >= req_prefix.len() && text[..pos].ends_with(req_prefix) {
-                        continue;
-                    }
-                }
-                if wrong == "สารบัน" && text[pos..].starts_with("สารบันเทิง") {
-                    continue;
-                }
-                // ป้องกันการรายงานซ้ำซ้อนเมื่อคำผิดที่ยาวกว่าครอบช่วงเดียวกันไว้แล้ว (เช่น ข้าราชกาล vs ราชกาล)
-                if covered_spans
-                    .iter()
-                    .any(|&(cs, ce)| pos < ce && end > cs)
+                let tail = &text[end..];
+                // เช่น สถานศึกษา, หลักปรัชญา, เอกสารบันทึก, สารบันเทิง
+                if (correct.starts_with(wrong) && text[pos..].starts_with(correct))
+                    || correct
+                        .strip_suffix(wrong)
+                        .is_some_and(|prefix| text[..pos].ends_with(prefix))
+                    || (wrong == "สือสาร" && text[..pos].ends_with("หนัง"))
+                    || (wrong == "สารบัน"
+                        && (tail.starts_with("ทึก")
+                            || tail.starts_with("เทิง")
+                            || tail.starts_with("ได")))
+                    || ((wrong.ends_with("คะ") || wrong.ends_with("ค่ะ"))
+                        && tail.starts_with(is_thai_letter_or_mark))
+                    || (matches!(wrong, "นะค่ะ" | "ไหมค่ะ")
+                        && self.is_noun_suffix(&text[..pos], wrong.trim_end_matches("ค่ะ")))
+                    || tail.starts_with(is_thai_combining_mark)
+                    || covered.iter().any(|&(a, b)| pos < b && end > a)
                 {
                     continue;
                 }
-                // ป้องกันกรณีคำสั้นๆ ดันไปทับกลางคำอื่นที่มีสระ/วรรณยุกต์ต่อท้าย
-                if let Some(next_ch) = text[end..].chars().next() {
-                    if is_thai_combining_mark(next_ch) {
-                        continue;
-                    }
-                }
-
-                covered_spans.push((pos, end));
-
-                if seen.insert((block.index, wrong.to_string())) {
-                    issues.push(SpellingIssue {
+                covered.push((pos, end));
+                found.insert(
+                    pos,
+                    SpellingIssue {
                         id: String::new(),
                         kind: SpellErrorKind::CommonTypo,
-                        word: wrong.to_string(),
+                        word: wrong.to_owned(),
                         context_snippet: snippet_around(text, pos, end, 26),
-                        suggestions: vec![correct.to_string()],
-                        reason: format!("คำที่มักเขียนผิดในหนังสือราชการ ควรใช้ \"{correct}\""),
+                        suggestions: vec![correct.to_owned()],
+                        reason: format!("ตามบริบทนี้ควรใช้ “{correct}”"),
                         block_index: block.index,
                         section_type: block.section_type,
                         occurrence_index: 1,
                         source_part: block.source_part.clone(),
-                    });
-                }
+                    },
+                );
             }
         }
-
-        covered_spans
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // แยกคำลงท้าย เช่น "ไปไหมค่ะ" ออกจากคำนาม "ผ้าไหมค่ะ" หรือ "ผู้ชนะค่ะ"
+    fn is_noun_suffix(&self, before: &str, particle: &str) -> bool {
+        let mut candidate = particle.to_string();
+        for ch in before.chars().rev().take(self.max_word_chars) {
+            if !is_thai_letter_or_mark(ch) {
+                break;
+            }
+            candidate.insert(0, ch);
+            if self.base_words.contains(candidate.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn check_unknown_tokens(
         &self,
         block: &DocumentBlock,
@@ -900,8 +831,7 @@ impl ThaiSpellChecker {
         covered_spans: &[(usize, usize)],
         suggestion_cache: &mut HashMap<String, Vec<String>>,
         compound_cache: &mut HashMap<String, Vec<String>>,
-        issues: &mut Vec<SpellingIssue>,
-        seen: &mut HashSet<(usize, String)>,
+        found: &mut BTreeMap<usize, SpellingIssue>,
     ) {
         let text = block.text.as_str();
         let person_tokens = extract_probable_person_tokens(text);
@@ -918,8 +848,7 @@ impl ThaiSpellChecker {
             if person_tokens.contains(run) || self.contains_word(run, extra_allowed) {
                 continue;
             }
-            // ถ้ารันนี้ถูกแจ้งใน UnicodeAnomaly ไปแล้วไม่ต้องตรวจซ้ำ
-            if seen.contains(&(block.index, run.to_string())) {
+            if covered_spans.iter().any(|&(a, b)| a <= run_start && run_end <= b) {
                 continue;
             }
 
@@ -1076,10 +1005,9 @@ impl ThaiSpellChecker {
                                 && bad_word != good_word
                                 && !person_tokens.contains(bad_word.as_str())
                                 && !self.contains_word(&bad_word, extra_allowed)
-                                && seen.insert((block.index, bad_word.clone()))
                             {
                                 run_extra_covered.push((abs_start, abs_end));
-                                issues.push(SpellingIssue {
+                                found.insert(abs_start, SpellingIssue {
                                     id: String::new(),
                                     kind: SpellErrorKind::UnknownWord,
                                     word: bad_word.clone(),
@@ -1181,13 +1109,14 @@ impl ThaiSpellChecker {
                         let abs_end = run_start + le;
                         let overlapped = covered_spans
                             .iter()
+                            .chain(run_extra_covered.iter())
                             .any(|&(cs, ce)| abs_start < ce && abs_end > cs);
                         if !overlapped
                             && !person_tokens.contains(bad_word.as_str())
                             && !self.contains_word(&bad_word, extra_allowed)
-                            && seen.insert((block.index, bad_word.clone()))
                         {
-                            issues.push(SpellingIssue {
+                            run_extra_covered.push((abs_start, abs_end));
+                            found.insert(abs_start, SpellingIssue {
                                 id: String::new(),
                                 kind: SpellErrorKind::UnknownWord,
                                 word: bad_word.clone(),
@@ -1225,9 +1154,10 @@ impl ThaiSpellChecker {
                         extra_allowed,
                         covered_spans,
                         suggestion_cache,
-                        seen,
+                        &run_extra_covered,
                     ) {
-                        issues.push(issue);
+                        run_extra_covered.push((unk_abs_start, unk_abs_end));
+                        found.insert(unk_abs_start, issue);
                         emitted_here = true;
                     }
                 }
@@ -1325,9 +1255,9 @@ impl ThaiSpellChecker {
                         extra_allowed,
                         covered_spans,
                         suggestion_cache,
-                        seen,
+                        &run_extra_covered,
                     ) {
-                        issues.push(issue);
+                        found.insert(run_start + ws, issue);
                         run_extra_covered.push((run_start + ws, run_start + we));
                         break;
                     }
@@ -1409,25 +1339,23 @@ impl ThaiSpellChecker {
 
                         if (1..=2).contains(&matches.len()) {
                             let best = &matches[0];
-                            if seen.insert((block.index, merged.to_string())) {
-                                run_extra_covered.push((abs_s, abs_e));
-                                issues.push(SpellingIssue {
-                                    id: String::new(),
-                                    kind: SpellErrorKind::UnknownWord,
-                                    word: merged.to_string(),
-                                    context_snippet: snippet_around(text, abs_s, abs_e, 26),
-                                    suggestions: matches.clone(),
-                                    reason: format!(
-                                        "คำประสมอาจพิมพ์เพี้ยนหรือตกหล่น (\"{merged}\" → ควรเป็น \"{best}\")"
-                                    ),
-                                    block_index: block.index,
-                                    section_type: block.section_type,
-                                    occurrence_index: 1,
-                                    source_part: block.source_part.clone(),
-                                });
-                                matched_span = span;
-                                break;
-                            }
+                            run_extra_covered.push((abs_s, abs_e));
+                            found.insert(abs_s, SpellingIssue {
+                                id: String::new(),
+                                kind: SpellErrorKind::UnknownWord,
+                                word: merged.to_string(),
+                                context_snippet: snippet_around(text, abs_s, abs_e, 26),
+                                suggestions: matches.clone(),
+                                reason: format!(
+                                    "คำประสมอาจพิมพ์เพี้ยนหรือตกหล่น (\"{merged}\" → ควรเป็น \"{best}\")"
+                                ),
+                                block_index: block.index,
+                                section_type: block.section_type,
+                                occurrence_index: 1,
+                                source_part: block.source_part.clone(),
+                            });
+                            matched_span = span;
+                            break;
                         }
                     }
                     k += matched_span.max(1);
@@ -1500,7 +1428,7 @@ impl ThaiSpellChecker {
         extra_allowed: &HashSet<String>,
         covered_spans: &[(usize, usize)],
         suggestion_cache: &mut HashMap<String, Vec<String>>,
-        seen: &mut HashSet<(usize, String)>,
+        run_extra_covered: &[(usize, usize)],
     ) -> Option<SpellingIssue> {
         let candidate = run[local_start..local_end].trim().to_string();
         let char_len = candidate.chars().count();
@@ -1546,6 +1474,7 @@ impl ThaiSpellChecker {
         let abs_end = abs_start + candidate.len();
         if covered_spans
             .iter()
+            .chain(run_extra_covered.iter())
             .any(|&(cs, ce)| abs_start < ce && abs_end > cs)
         {
             return None;
@@ -1592,10 +1521,6 @@ impl ThaiSpellChecker {
             if !is_confident_typo {
                 return None;
             }
-        }
-
-        if !seen.insert((block.index, candidate.clone())) {
-            return None;
         }
 
         let reason = format!(
@@ -1750,7 +1675,7 @@ fn thai_consonant_mask(s: &str) -> u64 {
     mask
 }
 
-fn build_profile_allowed_words(profile: Option<&MasterProfile>) -> HashSet<String> {
+pub(crate) fn build_profile_allowed_words(profile: Option<&MasterProfile>) -> HashSet<String> {
     let mut set = HashSet::new();
     let Some(p) = profile else {
         return set;
@@ -1845,57 +1770,110 @@ fn next_tcc_index(chars: &[char], start: usize) -> usize {
     i.min(n)
 }
 
-fn detect_localized_combining_anomaly(run: &str) -> Option<(String, String, String, usize)> {
-    let char_pos: Vec<(usize, char)> = run.char_indices().collect();
-    for i in 1..char_pos.len() {
-        let (_, prev) = char_pos[i - 1];
-        let (_, curr) = char_pos[i];
-
-        if prev == curr && is_thai_combining_mark(curr) {
-            let start_idx = i.saturating_sub(2);
-            let end_idx = (i + 3).min(char_pos.len());
-            let start_b = char_pos[start_idx].0;
-            let end_b = if end_idx < char_pos.len() {
-                char_pos[end_idx].0
-            } else {
-                run.len()
-            };
-            let orig = run[start_b..end_b].to_string();
-            let mut fixed = String::with_capacity(orig.len());
-            for (k, &(_, ch)) in char_pos[start_idx..end_idx].iter().enumerate() {
-                if start_idx + k != i {
-                    fixed.push(ch);
-                }
-            }
-            return Some(("พิมพ์สระหรือวรรณยุกต์ซ้อนกัน".to_string(), orig, fixed, start_b));
+/// ข้ามเฉพาะตำแหน่งจริงในเอกสาร ไม่ยกเว้นคำเดียวกันที่ปรากฏที่อื่น
+pub(crate) fn protected_spans(
+    text: &str,
+    custom: &HashSet<String>,
+    profile: &HashSet<String>,
+) -> Vec<(usize, usize)> {
+    static TECHNICAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:https?://|www\.|[a-z]:\\|file://)[^\s<>"'()\[\]{}“”]+"#,
+            r"|[\w.+%-]+@[\w-]+(?:\.[\w-]+)+",
+            r"|`[^`\r\n]+`",
+        ))
+        .expect("technical spans")
+    });
+    let mut spans: Vec<_> = TECHNICAL
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    for term in custom.iter().chain(profile) {
+        if term.trim().is_empty() {
+            continue;
         }
-
-        if is_thai_tone_mark(prev) && is_thai_upper_lower_vowel(curr) {
-            let start_idx = i.saturating_sub(2);
-            let end_idx = (i + 3).min(char_pos.len());
-            let start_b = char_pos[start_idx].0;
-            let end_b = if end_idx < char_pos.len() {
-                char_pos[end_idx].0
-            } else {
-                run.len()
-            };
-            let orig = run[start_b..end_b].to_string();
-            let mut local_chars: Vec<char> = char_pos[start_idx..end_idx]
-                .iter()
-                .map(|&(_, c)| c)
-                .collect();
-            let local_i = i - start_idx;
-            local_chars.swap(local_i - 1, local_i);
-            let fixed: String = local_chars.into_iter().collect();
-            return Some((
-                "พิมพ์ลำดับวรรณยุกต์ก่อนสระ (ควรพิมพ์สระก่อนวรรณยุกต์)".to_string(),
-                orig,
-                fixed,
-                start_b,
-            ));
+        for (start, _) in text.match_indices(term) {
+            spans.push((start, start + term.len()));
         }
     }
-    None
+    spans
+}
+
+/// ตำแหน่งที่ i ของผลลัพธ์ตรงกับไบต์ที่ boundaries[i] ของข้อความเดิม
+fn repaired_thai_run(run: &str) -> Option<(String, Vec<usize>)> {
+    let (mut fixed, mut boundaries) = repair_thai_pass(run)?;
+    // ลบเครื่องหมายซ้ำก่อนสลับตำแหน่งหรือรวมสระอำ เช่น ดํํา → ดํา → ดำ
+    for _ in 0..2 {
+        let Some((next, offsets)) = repair_thai_pass(&fixed) else {
+            break;
+        };
+        let source_offsets: Vec<_> = fixed
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(fixed.len()))
+            .collect();
+        boundaries = offsets
+            .into_iter()
+            .map(|i| {
+                boundaries[source_offsets
+                    .binary_search(&i)
+                    .expect("character boundary")]
+            })
+            .collect();
+        fixed = next;
+    }
+    Some((fixed, boundaries))
+}
+
+fn repair_thai_pass(run: &str) -> Option<(String, Vec<usize>)> {
+    let mut chars = run.char_indices().peekable();
+    let mut fixed = String::new();
+    let mut boundaries = Vec::new();
+    let mut copied = 0;
+    while let Some((start, ch)) = chars.next() {
+        let Some(&(_, next)) = chars.peek() else {
+            break;
+        };
+        let doubled = ch == next
+            && (is_thai_combining_mark(ch)
+                || matches!(ch, 'า' | 'ะ' | 'ำ' | 'เ' | 'แ' | 'โ' | 'ไ' | 'ใ'));
+        let swapped = is_thai_tone_mark(ch) && is_thai_upper_lower_vowel(next);
+        let split_am = ch == 'ํ'
+            && (next == 'า'
+                || (is_thai_tone_mark(next) && run[start..].chars().nth(2) == Some('า')));
+        if !(doubled || swapped || split_am) {
+            continue;
+        }
+
+        boundaries.extend(run[copied..start].char_indices().map(|(i, _)| copied + i));
+        fixed.push_str(&run[copied..start]);
+        boundaries.push(start);
+        let (second, _) = chars.next().unwrap();
+        if doubled {
+            while chars.peek().is_some_and(|&(_, c)| c == ch) {
+                chars.next();
+            }
+            fixed.push(if ch == 'เ' { 'แ' } else { ch });
+        } else if swapped {
+            fixed.push(next);
+            boundaries.push(second);
+            fixed.push(ch);
+        } else {
+            if is_thai_tone_mark(next) {
+                fixed.push(next);
+                boundaries.push(chars.next().unwrap().0);
+            }
+            fixed.push('ำ');
+        }
+        copied = chars.peek().map_or(run.len(), |&(i, _)| i);
+    }
+    if boundaries.is_empty() {
+        return None;
+    }
+    boundaries.extend(run[copied..].char_indices().map(|(i, _)| copied + i));
+    boundaries.push(run.len());
+    fixed.push_str(&run[copied..]);
+    Some((fixed, boundaries))
 }
 
 fn thai_runs(text: &str) -> Vec<(usize, &str)> {
@@ -2374,34 +2352,6 @@ fn same_word_story(a: SectionType, b: SectionType) -> bool {
     }
 }
 
-fn populate_spelling_occurrence_indices(blocks: &[DocumentBlock], issues: &mut [SpellingIssue]) {
-    let mut seen_in_block: HashMap<(usize, String), usize> = HashMap::new();
-    for issue in issues.iter_mut() {
-        let needle = issue.word.trim();
-        if needle.is_empty() {
-            issue.occurrence_index = 1;
-            continue;
-        }
-        let mut count = 0usize;
-        for b in blocks {
-            if !same_word_story(b.section_type, issue.section_type) {
-                continue;
-            }
-            if b.index < issue.block_index {
-                count += b.text.matches(needle).count();
-            } else if b.index == issue.block_index {
-                let nth_here = seen_in_block
-                    .entry((b.index, needle.to_string()))
-                    .or_insert(0);
-                *nth_here += 1;
-                count += *nth_here;
-                break;
-            }
-        }
-        issue.occurrence_index = count.max(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2843,5 +2793,141 @@ mod tests {
             "block 2 (เด็กขาดแรงจูงใจ / การรายงาน / ออมทรัพย์) must have ZERO false positives, got: {:?}",
             b2_issues
         );
+    }
+
+    #[test]
+    fn counts_exact_repeated_positions_in_source_order_across_word_stories() {
+        let checker = ThaiSpellChecker::from_static_word_list(crate::EMBEDDED_THAI_DICT, vec![]);
+        let mut blocks = vec![
+            doc_block(0, "หลักปรัชญา"),
+            doc_block(1, "หลักปรัชญา ลักปรัชญา"),
+            doc_block(2, "หลักปรัชญา ลักปรัชญา โอกาศ ลักปรัชญา โอกาศ"),
+            doc_block(3, "ลักปรัชญา"),
+        ];
+        blocks[1].section_type = SectionType::Header;
+        blocks[3].section_type = SectionType::Table;
+        let report = checker.check_document(&blocks, None);
+        let positions: Vec<_> = report
+            .issues
+            .iter()
+            .map(|i| (i.block_index, i.word.as_str(), i.occurrence_index))
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (1, "ลักปรัชญา", 2),
+                (2, "ลักปรัชญา", 3),
+                (2, "โอกาศ", 1),
+                (2, "ลักปรัชญา", 4),
+                (2, "โอกาศ", 2),
+                (3, "ลักปรัชญา", 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_only_protected_spans_and_respects_dictionary_changes() {
+        let mut checker =
+            ThaiSpellChecker::from_static_word_list(crate::EMBEDDED_THAI_DICT, vec![]);
+        let blocks = [
+            doc_block(
+                0,
+                r#"https://example.org/โอกาศ?x=อนุญาติ foo@โอกาศ.ไทย C:\งาน\โอกาศ.docx `โอกาศ`"#,
+            ),
+            doc_block(1, "บริษัทโอกาศไทย โอกาศ"),
+        ];
+        checker.add_custom_word("โอกาศไทย");
+        let report = checker.check_document(&blocks, None);
+        assert_eq!(report.issue_count, 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].occurrence_index, 6);
+        assert_eq!(report.issues[0].word, "โอกาศ");
+        assert!(checker.remove_custom_word("โอกาศไทย"));
+        assert_eq!(checker.check_document(&blocks, None).issue_count, 2);
+        checker.add_custom_word("โอกาศ");
+        assert_eq!(checker.check_document(&blocks, None).issue_count, 0);
+    }
+
+    #[test]
+    fn multiple_unicode_repairs_reconstruct_the_sentence_without_broken_clusters() {
+        let checker = ThaiSpellChecker::from_static_word_list(crate::EMBEDDED_THAI_DICT, vec![]);
+        let original = "📌 สํานักงานส่่งเสริิมการเรีียนรู้้ ดํําเนินการ นํ้า น้ํา ก่ี เเบบฟอร์ม";
+        let report = checker.check_document(&[doc_block(0, original)], None);
+        let mut fixed = String::new();
+        let mut tail = original;
+        for issue in &report.issues {
+            assert_eq!(issue.kind, SpellErrorKind::UnicodeAnomaly, "{issue:?}");
+            assert!(!issue.word.starts_with(is_thai_combining_mark));
+            let (prefix, rest) = tail
+                .split_once(&issue.word)
+                .expect("ordered original spans");
+            fixed.push_str(prefix);
+            fixed.push_str(&issue.suggestions[0]);
+            tail = rest;
+        }
+        fixed.push_str(tail);
+        assert_eq!(fixed, "📌 สำนักงานส่งเสริมการเรียนรู้ ดำเนินการ น้ำ น้ำ กี่ แบบฟอร์ม");
+    }
+
+    #[test]
+    fn context_avoids_false_positives_and_catches_adjacent_errors() {
+        let checker = ThaiSpellChecker::from_static_word_list(crate::EMBEDDED_THAI_DICT, vec![]);
+        let blocks = [
+            doc_block(
+                0,
+                "ขอบคุณคะแนนเสียงของทุกคน ผู้ชนะค่ะ ค่าพาหนะค่ะ ผ้าไหมค่ะ ข้อเสนอแนะค่ะ",
+            ),
+            doc_block(
+                1,
+                "ข่าวสารบันเทิง เอกสารบันทึกข้อความ หนังสือสารานุกรม สถานศึกษา ประชาสัมพันธ์",
+            ),
+            doc_block(2, "สวัสดีคะ ขอบคุณนะค่ะ ขออนุญาตินะค่ะ คุณไปไหมค่ะ"),
+            doc_block(3, "สำนังงาน ขออนุมัตงบประมาน ค่าไช้จ่าย สถาณที่ วัตถุประสงค"),
+        ];
+        let report = checker.check_document(&blocks, None);
+        let pairs: Vec<_> = report
+            .issues
+            .iter()
+            .map(|i| (i.word.as_str(), i.suggestions[0].as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("สวัสดีคะ", "สวัสดีค่ะ"),
+                ("ขอบคุณนะค่ะ", "ขอบคุณนะคะ"),
+                ("อนุญาติ", "อนุญาต"),
+                ("นะค่ะ", "นะคะ"),
+                ("ไหมค่ะ", "ไหมคะ"),
+                ("สำนังงาน", "สำนักงาน"),
+                ("อนุมัต", "อนุมัติ"),
+                ("งบประมาน", "งบประมาณ"),
+                ("ค่าไช้จ่าย", "ค่าใช้จ่าย"),
+                ("สถาณที่", "สถานที่"),
+                ("วัตถุประสงค", "วัตถุประสงค์"),
+            ]
+        );
+        assert_eq!(checker.suggest("คำนวน", 3), ["คำนวณ"]);
+        assert!(checker.suggest("คำนวน", 0).is_empty());
+    }
+
+    #[test]
+    fn known_corrections_are_stable_and_exact() {
+        let checker = ThaiSpellChecker::from_static_word_list(crate::EMBEDDED_THAI_DICT, vec![]);
+        let mut failures = Vec::new();
+        let mut distinct = HashSet::new();
+        for &(wrong, correct) in CONTEXT_TYPOS.iter().chain(COMMON_OFFICIAL_TYPOS) {
+            assert!(distinct.insert(wrong), "duplicate rule for {wrong}");
+            let report = checker.check_document(&[doc_block(0, wrong)], None);
+            if report.issue_count != 1
+                || report.issues[0].word != wrong
+                || report.issues[0].suggestions != [correct]
+            {
+                failures.push(format!("{wrong} → {correct}"));
+            }
+            let clean = checker.check_document(&[doc_block(0, correct)], None);
+            for issue in clean.issues {
+                failures.push(format!("{} flagged in {}", issue.word, correct));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join(", "));
     }
 }

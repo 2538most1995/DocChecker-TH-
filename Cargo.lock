@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "doc-checker-th"
-version = "5.8.0"
+version = "5.9.0"
 dependencies = [
  "calamine",
  "dispatch2",
@@ -1068,6 +1068,7 @@ dependencies = [
  "serde_json",
  "strsim",
  "thiserror 2.0.30",
+ "tiny-skia",
  "ureq",
  "zip 2.6.1",
 ]
